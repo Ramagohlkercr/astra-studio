@@ -85,8 +85,8 @@ export interface RotaryPlacement {
 }
 
 export const DEFAULT_ROTARY_CONFIG: RotaryConfig = {
-  rotaryType: 'roller',
-  accessoryProfileId: 'vank-roller-standard',
+  rotaryType: 'chuck',
+  accessoryProfileId: 'vank-sanou-chuck',
   rotationDirection: 'normal',
   objectDiameterMm: 75,
   usefulLengthMm: 100,
@@ -302,9 +302,20 @@ export function sanitizeRotaryConfig(raw: unknown): RotaryConfig | undefined {
   const ok = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
   if (!ok(r.objectDiameterMm) || !ok(r.usefulLengthMm) || !ok(r.arcDeg)) return undefined;
 
-  const rotaryType: RotaryType = r.rotaryType === 'chuck' ? 'chuck' : 'roller';
-  const defaultProfileId = rotaryType === 'chuck' ? 'vank-sanou-chuck' : 'vank-roller-standard';
-  const profileId = typeof r.accessoryProfileId === 'string' ? r.accessoryProfileId : defaultProfileId;
+  const isLegacyRollerDefault =
+    r.rotaryType === 'roller' &&
+    (!r.accessoryProfileId || r.accessoryProfileId === 'vank-roller-standard') &&
+    !ok(r.rollerDiameterMm);
+
+  const rotaryType: RotaryType =
+    !isLegacyRollerDefault && r.rotaryType === 'roller' ? 'roller' : 'chuck';
+  const defaultProfileId = 'vank-sanou-chuck';
+  const rawProfileId = typeof r.accessoryProfileId === 'string' ? r.accessoryProfileId : defaultProfileId;
+  const profileId =
+    rotaryType === 'chuck' &&
+    (rawProfileId === 'vank-roller-standard' || rawProfileId === 'vank-chuck-standard')
+      ? defaultProfileId
+      : rawProfileId;
 
   return {
     ...DEFAULT_ROTARY_CONFIG,

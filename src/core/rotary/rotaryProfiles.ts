@@ -83,29 +83,6 @@ export const DEFAULT_ROTARY_ACCESSORY_PROFILES: RotaryAccessoryProfile[] = [
     isBuiltIn: true,
     notes: 'Mandril Sanou conectado al eje Y de la Vank 9060 (Ruida RDC8445S). Los 3200 pasos son ilustrativos; requiere calibración física real con giro 360° o patrón métrico.',
   },
-  {
-    id: 'vank-roller-standard',
-    name: 'Rotativo de Rodillos Vank 9060',
-    type: 'roller',
-    rollerDiameterMm: 50.0,
-    stepsPerRotation: 3200,
-    rotationDirection: 'normal',
-    calibrationStatus: 'uncalibrated',
-    isCalibrated: false,
-    isBuiltIn: true,
-    notes: 'Accesorio de rodillos dobles. Los 3200 pasos y el diámetro de 50 mm son ilustrativos; deben medirse y calibrarse en el banco de trabajo.',
-  },
-  {
-    id: 'vank-chuck-standard',
-    name: 'Mandril 3 Mordazas (Chuck Estándar)',
-    type: 'chuck',
-    stepsPerRotation: 3200,
-    rotationDirection: 'normal',
-    calibrationStatus: 'uncalibrated',
-    isCalibrated: false,
-    isBuiltIn: true,
-    notes: 'Plato autocentrante estándar para copas, mates y formas cónicas. Pasos ilustrativos no verificados.',
-  },
 ];
 
 interface MinimalStorage {
@@ -130,7 +107,11 @@ export function loadRotaryAccessoryProfiles(): RotaryAccessoryProfile[] {
     if (!Array.isArray(parsed) || parsed.length === 0) {
       return structuredClone(DEFAULT_ROTARY_ACCESSORY_PROFILES);
     }
-    const sanitized = parsed.map(sanitizeAccessoryProfile).filter((p): p is RotaryAccessoryProfile => p !== null);
+    const sanitized = parsed
+      .map(sanitizeAccessoryProfile)
+      .filter((p): p is RotaryAccessoryProfile => p !== null)
+      // El taller trabaja exclusivamente con el Mandril Sanou: limpiar perfiles built-in obsoletos de rodillos/genéricos sin calibración
+      .filter((p) => p.id !== 'vank-roller-standard' && p.id !== 'vank-chuck-standard');
     if (sanitized.length === 0) return structuredClone(DEFAULT_ROTARY_ACCESSORY_PROFILES);
 
     // Asegurar que perfiles clave de fábrica estén presentes
@@ -319,7 +300,7 @@ export function sanitizeAccessoryProfile(raw: unknown): RotaryAccessoryProfile |
   const p = raw as Partial<RotaryAccessoryProfile>;
   if (!p.id || typeof p.id !== 'string') return null;
   if (!p.name || typeof p.name !== 'string') return null;
-  const type: RotaryAccessoryType = p.type === 'chuck' ? 'chuck' : 'roller';
+  const type: RotaryAccessoryType = p.type === 'roller' ? 'roller' : 'chuck';
   const steps = Number(p.stepsPerRotation);
   if (!Number.isFinite(steps) || steps <= 0) return null;
   const rollerD = p.rollerDiameterMm !== undefined ? Number(p.rollerDiameterMm) : undefined;

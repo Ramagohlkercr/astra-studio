@@ -172,6 +172,7 @@ export const ROTARY_PRESETS: {
     label: 'Vaso Recto / Cilindro Ø 75 × 90 mm',
     category: 'Vasos',
     patch: {
+      rotaryType: 'chuck',
       objectDiameterMm: 75,
       endDiameterMm: undefined,
       usefulLengthMm: 90,
@@ -182,6 +183,7 @@ export const ROTARY_PRESETS: {
     label: 'Botella de Vino / Gin Ø 75 × 140 mm',
     category: 'Botellas',
     patch: {
+      rotaryType: 'chuck',
       objectDiameterMm: 75,
       endDiameterMm: undefined,
       usefulLengthMm: 140,
@@ -192,6 +194,7 @@ export const ROTARY_PRESETS: {
     label: 'Lata 330 ml Ø 66 × 90 mm',
     category: 'Latas',
     patch: {
+      rotaryType: 'chuck',
       objectDiameterMm: 66,
       endDiameterMm: undefined,
       usefulLengthMm: 90,
@@ -359,25 +362,43 @@ export function RotaryPanel({
     })
   );
 
-  // Perfiles de hardware persistentes
+  // Perfiles de hardware persistentes (el taller opera exclusivamente con Mandril Sanou)
   const [profiles, setProfiles] = useState<RotaryAccessoryProfile[]>(() =>
     loadRotaryAccessoryProfiles()
   );
   const [selectedProfileId, setSelectedProfileId] = useState<string>(() => {
     if (
       config.accessoryProfileId &&
-      profiles.some((p) => p.id === config.accessoryProfileId)
+      profiles.some((p) => p.id === config.accessoryProfileId && p.type === 'chuck')
     ) {
       return config.accessoryProfileId;
     }
-    const match = profiles.find((p) => p.type === config.rotaryType);
-    return (
-      match?.id ||
-      (config.rotaryType === 'chuck'
-        ? 'vank-sanou-chuck'
-        : 'vank-roller-standard')
-    );
+    const match = profiles.find((p) => p.id === 'vank-sanou-chuck' || p.type === 'chuck');
+    return match?.id || 'vank-sanou-chuck';
   });
+
+  // Si un proyecto antiguo venía guardado con rodillos, migrarlo automáticamente al Mandril Sanou
+  useEffect(() => {
+    if (
+      config.rotaryType !== 'chuck' ||
+      config.accessoryProfileId === 'vank-roller-standard' ||
+      config.rollerDiameterMm !== undefined
+    ) {
+      const sanou =
+        profiles.find((p) => p.id === 'vank-sanou-chuck') ??
+        profiles.find((p) => p.type === 'chuck');
+      const targetId = sanou?.id || 'vank-sanou-chuck';
+      setSelectedProfileId(targetId);
+      onConfigChange({
+        ...config,
+        rotaryType: 'chuck',
+        accessoryProfileId: targetId,
+        rollerDiameterMm: undefined,
+        stepsPerRotation: sanou?.stepsPerRotation ?? config.stepsPerRotation,
+        rotationDirection: sanou?.rotationDirection ?? config.rotationDirection,
+      });
+    }
+  }, [config.rotaryType, config.accessoryProfileId, config.rollerDiameterMm]);
   const [newProfileName, setNewProfileName] = useState<string>('');
   const [isAddingProfile, setIsAddingProfile] = useState<boolean>(false);
 
@@ -570,19 +591,17 @@ export function RotaryPanel({
   };
 
   const handleToggleRotaryType = (newType: RotaryType) => {
-    const matchingProfile = profiles.find((p) => p.type === newType);
-    const newProfId =
-      matchingProfile?.id ||
-      (newType === 'chuck' ? 'vank-sanou-chuck' : 'vank-roller-standard');
+    const resolvedType: RotaryType = newType === 'chuck' ? 'chuck' : 'chuck';
+    const matchingProfile =
+      profiles.find((p) => p.id === 'vank-sanou-chuck') ??
+      profiles.find((p) => p.type === resolvedType);
+    const newProfId = matchingProfile?.id || 'vank-sanou-chuck';
     setSelectedProfileId(newProfId);
     setConfig((c) => ({
       ...c,
-      rotaryType: newType,
+      rotaryType: 'chuck',
       accessoryProfileId: newProfId,
-      rollerDiameterMm:
-        newType === 'roller'
-          ? (matchingProfile?.rollerDiameterMm ?? 50.0)
-          : undefined,
+      rollerDiameterMm: undefined,
       stepsPerRotation: matchingProfile?.stepsPerRotation ?? c.stepsPerRotation,
       rotationDirection:
         matchingProfile?.rotationDirection ?? c.rotationDirection,
@@ -2173,7 +2192,7 @@ export function RotaryPanel({
                 <p className="text-[10px] text-slate-300 leading-snug">
                   {autoConnectAnalysis
                     ? autoConnectAnalysis.autoCalibration.message
-                    : 'Al detectar la Vank 9060 en red, Astra Studio vincula el Mandril/Rodillos y aplica la escala Y calibrada automáticamente sin usar LightBurn.'}
+                    : 'Al detectar la Vank 9060 en red, Astra Studio vincula el Mandril Sanou y aplica la escala Y calibrada automáticamente sin usar LightBurn.'}
                 </p>
               </div>
 
@@ -2699,21 +2718,14 @@ export function RotaryPanel({
                     Más opciones de posición y sujeción ▾
                   </summary>
                   <div className="grid grid-cols-2 gap-2.5 pt-2.5">
-                    <label className="space-y-1">
+                    <div className="space-y-1">
                       <span className="text-[11px] text-slate-400">
-                        Tipo de sujeción
+                        Accesorio rotativo
                       </span>
-                      <select
-                        className={field}
-                        value={config.rotaryType}
-                        onChange={(e) =>
-                          handleToggleRotaryType(e.target.value as RotaryType)
-                        }
-                      >
-                        <option value="chuck">Mandril 3 Mordazas (Chuck)</option>
-                        <option value="roller">Rodillos (Roller)</option>
-                      </select>
-                    </label>
+                      <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/90 border border-slate-700/80 text-xs font-semibold text-cyan-300">
+                        Mandril Sanou 3 Mordazas (Chuck)
+                      </div>
+                    </div>
 
                     <label className="space-y-1">
                       <span className="text-[11px] text-slate-400">

@@ -159,8 +159,10 @@ describe('Rotary hardware configuration',()=>{
  expect(computeRotaryLayout({...DEFAULT_ROTARY_CONFIG,arcDeg:0.5},{widthMm:1,heightMm:1}).valid).toBe(false);
  });
  it('preserves real hardware measurements on reload',()=>{
- const restored=sanitizeRotaryConfig({...DEFAULT_ROTARY_CONFIG,stepsPerRotation:12500,rollerDiameterMm:32});
+ const restored=sanitizeRotaryConfig({...DEFAULT_ROTARY_CONFIG,rotaryType:'roller',stepsPerRotation:12500,rollerDiameterMm:32});
  expect(restored?.stepsPerRotation).toBe(12500);expect(restored?.rollerDiameterMm).toBe(32);
+ expect(DEFAULT_ROTARY_CONFIG.rotaryType).toBe('chuck');
+ expect(DEFAULT_ROTARY_CONFIG.accessoryProfileId).toBe('vank-sanou-chuck');
  expect(DEFAULT_ROTARY_CONFIG.rollerDiameterMm).toBeUndefined();
  });
 });
