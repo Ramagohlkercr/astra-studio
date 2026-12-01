@@ -6,6 +6,8 @@ export type MachineWatchPhase = 'idle' | 'armed' | 'running' | 'paused' | 'finis
 
 export interface MachineJobTimerState {
   phase: MachineWatchPhase;
+  completionConfirmed?: boolean;
+  startedFromArmed?: boolean;
   source: 'hardware' | 'manual';
   jobName: string;
   totalPieces: number;
@@ -42,7 +44,7 @@ export function createInitialJobTimerState(): MachineJobTimerState {
     finishedAtMs: null,
     popupMinimized: false,
     soundEnabled: true,
-    autoAlertOnManualZero: true,
+    autoAlertOnManualZero: false,
   };
 }
 
@@ -54,6 +56,7 @@ export function armJobTimerWatch(
   return {
     ...prev,
     phase: 'armed',
+    completionConfirmed: false,
     source: 'hardware',
     jobName: params.jobName,
     totalPieces: params.totalPieces,
@@ -80,6 +83,8 @@ export function startJobTimerExecution(
   return {
     ...prev,
     phase: 'running',
+    completionConfirmed: false,
+    startedFromArmed: prev.phase === 'armed',
     source: params.source,
     jobName: params.jobName ?? prev.jobName,
     totalPieces: params.totalPieces ?? prev.totalPieces,
@@ -123,9 +128,10 @@ export function resumeJobTimerExecution(
 
 export function finishJobTimerExecution(
   prev: MachineJobTimerState,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  confirmed = true
 ): MachineJobTimerState {
-  if (prev.phase === 'finished') return prev;
+  if (prev.phase === 'finished') return { ...prev, completionConfirmed: confirmed || prev.completionConfirmed };
   const extraPause =
     prev.phase === 'paused' && prev.pauseStartedAtMs !== null
       ? Math.max(0, nowMs - prev.pauseStartedAtMs)
@@ -133,6 +139,7 @@ export function finishJobTimerExecution(
   return {
     ...prev,
     phase: 'finished',
+    completionConfirmed: confirmed,
     pauseStartedAtMs: null,
     pausedAccumMs: prev.pausedAccumMs + extraPause,
     finishedAtMs: nowMs,
@@ -164,12 +171,12 @@ export function computeLiveTimerSnapshot(
   const activeMs = Math.max(0, refEndMs - state.startedAtMs - state.pausedAccumMs);
   const elapsedSec = Math.floor(activeMs / 1000);
   const totalSec = Math.max(1, state.estimatedTotalSec);
-  const remainingSec = Math.max(0, totalSec - elapsedSec);
+  const remainingSec = Math.max(0, Math.ceil(totalSec - activeMs / 1000));
   const overtimeSec = Math.max(0, elapsedSec - totalSec);
   const progressPercent =
     state.phase === 'finished' ? 100 : Math.min(99, Math.round((elapsedSec / totalSec) * 100));
   const estimatedFinishAtMs =
-    state.phase === 'running' ? nowMs + remainingSec * 1000 : null;
+    state.phase === 'running' ? state.startedAtMs + state.pausedAccumMs + totalSec * 1000 : null;
 
   return {
     elapsedSec,
@@ -178,6 +185,20 @@ export function computeLiveTimerSnapshot(
     progressPercent,
     estimatedFinishAtMs,
   };
+}
+
+export type IdleFinishVerdict = 'completed' | 'stopped' | 'ambiguous';
+
+/**
+ * Cuando la controladora queda inactiva, decide si el trabajo terminó solo comparando el tiempo
+ * real con el estimado: casi completo = terminó; muy corto = lo detuvieron; en el medio, se pregunta.
+ */
+export function classifyIdleFinish(elapsedSec: number, estimatedSec: number): IdleFinishVerdict {
+  if (!(estimatedSec > 0) || !(elapsedSec >= 0)) return 'ambiguous';
+  const ratio = elapsedSec / estimatedSec;
+  if (ratio >= 0.9) return 'completed';
+  if (ratio < 0.5) return 'stopped';
+  return 'ambiguous';
 }
 
 /** Formatea segundos en reloj cronómetro limpio (`MM:SS` o `HH:MM:SS`). */
@@ -228,6 +249,77 @@ export function playWorkshopCompletionAlertChime(): void {
   } catch {
     // Silencio seguro en entornos sin dispositivo de audio
   }
+}
+
+export function toggleManualZeroAlert(prev: MachineJobTimerState): MachineJobTimerState {
+  return {
+    ...prev,
+    autoAlertOnManualZero: !prev.autoAlertOnManualZero,
+  };
+}
+
+/**
+ * Actualiza el estimado de un monitor armado mientras aún espera START en la máquina
+ * (p. ej. tras leer aceleraciones reales de la Vank o ajustar la grilla en el lienzo).
+ */
+export function syncArmedTimerEstimate(
+  prev: MachineJobTimerState,
+  params: { totalPieces: number; estimatedTotalSec: number; jobName?: string }
+): MachineJobTimerState {
+  if (prev.phase !== 'armed') return prev;
+  const nextSec = Math.max(1, Math.round(params.estimatedTotalSec));
+  const nextPieces = Math.max(0, Math.round(params.totalPieces));
+  const nextName = params.jobName ?? prev.jobName;
+  if (
+    prev.estimatedTotalSec === nextSec &&
+    prev.totalPieces === nextPieces &&
+    prev.jobName === nextName
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    estimatedTotalSec: nextSec,
+    totalPieces: nextPieces,
+    jobName: nextName,
+  };
+}
+
+/** Ajusta en +/- segundos el tiempo total estimado sin bajar de 10 s. */
+export function adjustTimerEstimatedSec(
+  prev: MachineJobTimerState,
+  deltaSec: number
+): MachineJobTimerState {
+  return {
+    ...prev,
+    estimatedTotalSec: Math.max(10, Math.round(prev.estimatedTotalSec + deltaSec)),
+  };
+}
+
+export interface LiveProductionPace {
+  secPerPiece: number;
+  piecesPerMin: number;
+  fromLiveElapsed: boolean;
+}
+
+/** Calcula ritmo de producción (seg/etiqueta y u./min) usando el tiempo vivo si lleva >= 15s o el estimado. */
+export function computeLiveProductionPace(params: {
+  elapsedSec: number;
+  progressPercent: number;
+  totalPieces: number;
+  estimatedTotalSec: number;
+}): LiveProductionPace | null {
+  const { elapsedSec, progressPercent, totalPieces, estimatedTotalSec } = params;
+  if (!(totalPieces > 0) || !(estimatedTotalSec > 0)) return null;
+  const useLive = elapsedSec >= 15 && progressPercent >= 5 && progressPercent < 100;
+  const projectedTotalSec = useLive ? elapsedSec / (progressPercent / 100) : estimatedTotalSec;
+  const secPerPiece = projectedTotalSec / totalPieces;
+  if (!Number.isFinite(secPerPiece) || secPerPiece <= 0) return null;
+  return {
+    secPerPiece: Number(secPerPiece.toFixed(1)),
+    piecesPerMin: Number((60 / secPerPiece).toFixed(1)),
+    fromLiveElapsed: useLive,
+  };
 }
 
 /** Solicita permiso y dispara notificación nativa de sistema cuando termina la Vank 9060. */

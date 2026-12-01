@@ -2,7 +2,7 @@
  * Astra Studio — Planificador Cinemático de Precisión y Calibración Automática Vank 9060 (Ruida RDC8445S)
  * Reproduce la física trapezoidal de aceleración/desaceleración, velocidad de esquina, sobreescaneo (overscan),
  * pasadas, modo unidireccional/bidireccional, agrupación (all_at_once / per_piece) e intervalo real
- * para que el cronómetro y la simulación coincidan 1:1 con la máquina física.
+ * para estimar la duración; los tiempos físicos requieren contrastarse con corridas completas.
  */
 
 import { Point2D } from '../types';
@@ -132,6 +132,13 @@ export function mergeControllerMotionParams(
  * Auto-ajuste empírico suave tras una ejecución real completa sin pausa manual:
  * acerca progresivamente el multiplicador al tiempo físico observado en la Vank 9060.
  */
+/** Peso (0.2–0.6) con el que una corrida real corrige el multiplicador de tiempo. */
+export function learningWeightForRun(observedActualSec: number): number {
+  if (observedActualSec < 45) return 0.2;
+  if (observedActualSec <= 600) return 0.35;
+  return Math.min(0.6, 0.35 + (0.25 * (observedActualSec - 600)) / 1200);
+}
+
 export function learnEmpiricalDurationRatio(
   current: MotionPlannerCalibration,
   observedActualSec: number,
@@ -145,8 +152,11 @@ export function learnEmpiricalDurationRatio(
     return current;
   }
   const adjustedTarget = clamp(current.empiricalTimeMultiplier * rawRatio, 0.65, 1.55);
+  // Las corridas largas dicen más sobre la máquina que las cortas, que están dominadas por
+  // arranque y aceleración: pesan más cuanto más duran.
+  const weight = learningWeightForRun(observedActualSec);
   const nextMult = clamp(
-    current.empiricalTimeMultiplier * 0.65 + adjustedTarget * 0.35,
+    current.empiricalTimeMultiplier * (1 - weight) + adjustedTarget * weight,
     0.65,
     1.55
   );
@@ -154,6 +164,21 @@ export function learnEmpiricalDurationRatio(
     ...current,
     empiricalTimeMultiplier: Number(nextMult.toFixed(4)),
     source: current.source === 'controller' ? 'controller' : 'empirical',
+    updatedAtMs: nowMs,
+  };
+  saveStoredMotionCalibration(next);
+  return next;
+}
+
+/** Restablece el multiplicador empírico de tiempo a 1.00× conservando los parámetros físicos de aceleración. */
+export function resetMotionEmpiricalMultiplier(
+  current: MotionPlannerCalibration,
+  nowMs = Date.now()
+): MotionPlannerCalibration {
+  const next: MotionPlannerCalibration = {
+    ...current,
+    empiricalTimeMultiplier: 1.0,
+    source: current.source === 'controller' ? 'controller' : 'default',
     updatedAtMs: nowMs,
   };
   saveStoredMotionCalibration(next);
@@ -296,7 +321,7 @@ export function computePolylineCutDurationSec(
 }
 
 /**
- * Calcula tiempo exacto de escaneo ráster (`Scan`) incluyendo:
+ * Estima el tiempo de escaneo ráster (`Scan`) incluyendo:
  *   - Distancia de aceleración + sobreescaneo (overscan = v^2 / a_scan) por cada pasada horizontal
  *   - Pasadas reales por intervalo `max(0.025, lineIntervalMm || 0.08)`
  *   - Doble retorno rápido si `bidirectional === false`
@@ -338,30 +363,28 @@ export function computeRasterBandScanDurationSec(
   let onePassSec = 0;
   let onePassDistMm = 0;
 
+  let emittedLines = realScanLines;
   if (params.activeRowWidthsMm && params.activeRowWidthsMm.length > 0) {
-    const sampleCount = params.activeRowWidthsMm.length;
-    const scaleLines = realScanLines / sampleCount;
-    let sumTime = 0;
-    let sumDist = 0;
-    for (let i = 0; i < sampleCount; i++) {
-      const w = Math.max(0.2, params.activeRowWidthsMm[i]);
-      const lineDistWithOverscan = w + overscanTotalMm;
-      let tLine =
-        computeTrapezoidMoveTimeSec(lineDistWithOverscan, vScan, 0, 0, aScan) + yStepTimeSec;
+    // Una entrada por fila física, incluidas las blancas. Nunca extrapolar sólo
+    // las filas oscuras a toda la altura: el compilador no graba filas vacías.
+    const widths = params.activeRowWidthsMm;
+    const rowStepMm = (params.maxY - params.minY) / widths.length;
+    let previousRow = 0;
+    emittedLines = 0;
+    for (let i = 0; i < widths.length; i++) {
+      if (widths[i] <= 0) continue;
+      const w = widths[i];
+      const lineDist = w + overscanTotalMm;
+      onePassSec += computeTrapezoidMoveTimeSec(lineDist, vScan, 0, 0, aScan);
+      onePassSec += computeTrapezoidMoveTimeSec((i - previousRow) * rowStepMm,
+        motion.idleSpeedMmPerSec, 0, 0, motion.idleAccelMmPerSec2);
       if (!params.bidirectional) {
-        tLine += computeTrapezoidMoveTimeSec(
-          lineDistWithOverscan,
-          motion.idleSpeedMmPerSec,
-          0,
-          0,
-          motion.idleAccelMmPerSec2
-        );
+        onePassSec += computeTrapezoidMoveTimeSec(lineDist, motion.idleSpeedMmPerSec, 0, 0, motion.idleAccelMmPerSec2);
       }
-      sumTime += tLine;
-      sumDist += w;
+      previousRow = i;
+      onePassDistMm += w;
+      emittedLines++;
     }
-    onePassSec = sumTime * scaleLines;
-    onePassDistMm = sumDist * scaleLines;
   } else {
     const lineDistWithOverscan = bboxWidth + overscanTotalMm;
     let tSingleLine =
@@ -380,9 +403,9 @@ export function computeRasterBandScanDurationSec(
   }
 
   return {
-    durationSec: Math.max(0.05, onePassSec * passes),
+    durationSec: emittedLines === 0 ? 0 : Math.max(0.05, onePassSec * passes),
     totalScanDistanceMm: onePassDistMm * passes,
-    scanLinesCount: realScanLines * passes,
+    scanLinesCount: emittedLines * passes,
   };
 }
 
@@ -393,10 +416,10 @@ export function extractActiveRowWidthsMmFromMask(
 ): number[] {
   const widths: number[] = [];
   for (const row of mask.rowRuns) {
-    if (!row || row.length === 0) continue;
+    if (!row || row.length === 0) { widths.push(0); continue; }
     const uMin = row[0][0];
     const uMax = row[row.length - 1][1];
-    widths.push(Math.max(0.2, (uMax - uMin) * spanXMm));
+    widths.push(Math.max(0, (uMax - uMin) * spanXMm));
   }
   return widths;
 }

@@ -129,9 +129,12 @@ import {
   MotionPlannerCalibration,
   rememberRuidaFileEstimate,
   RememberedRuidaFileEstimate,
+  resetMotionEmpiricalMultiplier,
 } from '../core/workbench/motionTiming';
 import {
+  adjustTimerEstimatedSec,
   armJobTimerWatch,
+  computeLiveProductionPace,
   computeLiveTimerSnapshot,
   createInitialJobTimerState,
   classifyIdleFinish,
@@ -143,6 +146,8 @@ import {
   requestAndNotifyWorkshopCompletion,
   resumeJobTimerExecution,
   startJobTimerExecution,
+  syncArmedTimerEstimate,
+  toggleManualZeroAlert,
 } from '../core/workbench/jobTimerAlert';
 import {
   addFileToQueue,
@@ -373,7 +378,9 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
 
   const firstIdlePollAtRef = useRef<number | null>(null);
   const consecutiveIdlePollsRef = useRef<number>(0);
+  const consecutiveUnreachablePollsRef = useRef<number>(0);
   const alertedCompletionRef = useRef<boolean>(false);
+  const manualZeroAlertedRef = useRef<boolean>(false);
   const hardwareRunWasPausedRef = useRef<boolean>(false);
   const hardwareSyncedKeyRef = useRef<string>('');
 
@@ -583,6 +590,18 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
     }, 1000);
     return () => window.clearInterval(id);
   }, [machineTimer.phase]);
+
+  // Si el monitor está armado esperando START, reflejar mejoras del estimado (aceleraciones Vank o cambio de grilla)
+  useEffect(() => {
+    if (machineTimer.phase !== 'armed') return;
+    const syncedSec = Math.max(10, Math.round(simulation.totalDurationSec));
+    setMachineTimer((prev) =>
+      syncArmedTimerEstimate(prev, {
+        totalPieces: validation.totalPieces,
+        estimatedTotalSec: syncedSec,
+      })
+    );
+  }, [machineTimer.phase, simulation.totalDurationSec, validation.totalPieces]);
 
   // La cola sigue al cronómetro: cuando la controladora arranca un archivo de la cola, lo marca en curso.
   useEffect(() => {
@@ -801,9 +820,14 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
         if (!st.reachable) {
           consecutiveIdlePollsRef.current = 0;
           firstIdlePollAtRef.current = null;
-          hardwareRunWasPausedRef.current = true;
+          consecutiveUnreachablePollsRef.current += 1;
+          // Evitar invalidar el auto-aprendizaje por micro-cortes UDP de 1-2 paquetes
+          if (consecutiveUnreachablePollsRef.current >= 12) {
+            hardwareRunWasPausedRef.current = true;
+          }
           return;
         }
+        consecutiveUnreachablePollsRef.current = 0;
 
         const syncKey = `${ip}:${port}`;
         if (hardwareSyncedKeyRef.current !== syncKey) {
@@ -931,7 +955,10 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
       } catch {
         consecutiveIdlePollsRef.current = 0;
         firstIdlePollAtRef.current = null;
-        hardwareRunWasPausedRef.current = true;
+        consecutiveUnreachablePollsRef.current += 1;
+        if (consecutiveUnreachablePollsRef.current >= 12) {
+          hardwareRunWasPausedRef.current = true;
+        }
       } finally { inFlight = false; }
     };
 
@@ -948,6 +975,58 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
     [machineTimer, timerNowMs]
   );
 
+  const liveProductionPace = useMemo(
+    () =>
+      computeLiveProductionPace({
+        elapsedSec: liveTimerSnapshot.elapsedSec,
+        progressPercent: liveTimerSnapshot.progressPercent,
+        totalPieces: machineTimer.totalPieces || validation.totalPieces,
+        estimatedTotalSec:
+          machineTimer.phase === 'idle'
+            ? Math.round(simulation.totalDurationSec)
+            : machineTimer.estimatedTotalSec,
+      }),
+    [
+      liveTimerSnapshot.elapsedSec,
+      liveTimerSnapshot.progressPercent,
+      machineTimer.phase,
+      machineTimer.totalPieces,
+      machineTimer.estimatedTotalSec,
+      validation.totalPieces,
+      simulation.totalDurationSec,
+    ]
+  );
+
+  // Aviso opcional al llegar a 00:00 en modo manual (sin cerrar el conteo para no cortar tiempo extra)
+  useEffect(() => {
+    if (machineTimer.phase !== 'running') {
+      manualZeroAlertedRef.current = false;
+      return;
+    }
+    if (
+      machineTimer.source === 'manual' &&
+      machineTimer.autoAlertOnManualZero &&
+      liveTimerSnapshot.remainingSec === 0 &&
+      !manualZeroAlertedRef.current
+    ) {
+      manualZeroAlertedRef.current = true;
+      if (machineTimer.soundEnabled) {
+        playWorkshopCompletionAlertChime();
+      }
+      onNotify(
+        `⏱ Tiempo estimado cumplido en "${machineTimer.jobName}". Tocá "Terminó" cuando frene el cabezal para registrar el tiempo real.`
+      );
+    }
+  }, [
+    machineTimer.phase,
+    machineTimer.source,
+    machineTimer.autoAlertOnManualZero,
+    machineTimer.soundEnabled,
+    machineTimer.jobName,
+    liveTimerSnapshot.remainingSec,
+    onNotify,
+  ]);
+
   const queueSnapshot = useMemo(
     () => computeQueueSnapshot(fileQueue, machineTimer.phase === 'running' || machineTimer.phase === 'paused' ? liveTimerSnapshot.elapsedSec : 0, timerNowMs),
     [fileQueue, machineTimer.phase, liveTimerSnapshot.elapsedSec, timerNowMs]
@@ -960,6 +1039,127 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
       estimatedSec: Math.max(10, Math.round(simulation.totalDurationSec)),
     }));
   };
+  const timerBreakdownAndCalibrationPanel = (
+    <div className="space-y-2 mb-3">
+      <div className="grid grid-cols-4 gap-1 text-[10px] font-mono">
+        <div className="px-1.5 py-1 rounded bg-slate-950/90 border border-slate-800 text-center">
+          <div className="text-[9px] text-slate-400">Grabado</div>
+          <div className="text-slate-100 font-bold">
+            {formatDuration(simulation.engraveDurationSec)}
+          </div>
+        </div>
+        <div className="px-1.5 py-1 rounded bg-slate-950/90 border border-slate-800 text-center">
+          <div className="text-[9px] text-slate-400">Agujeros</div>
+          <div className="text-sky-300 font-bold">
+            {formatDuration(simulation.holesDurationSec)}
+          </div>
+        </div>
+        <div className="px-1.5 py-1 rounded bg-slate-950/90 border border-slate-800 text-center">
+          <div className="text-[9px] text-slate-400">Corte</div>
+          <div className="text-rose-300 font-bold">
+            {formatDuration(simulation.outerCutDurationSec)}
+          </div>
+        </div>
+        <div className="px-1.5 py-1 rounded bg-slate-950/90 border border-slate-800 text-center">
+          <div className="text-[9px] text-slate-400">Vacío G0</div>
+          <div className="text-cyan-300 font-bold">
+            {formatDuration(simulation.rapidDurationSec)}
+          </div>
+        </div>
+      </div>
+
+      {liveProductionPace && (
+        <div className="flex items-center justify-between px-2 py-1 rounded bg-slate-950/70 border border-slate-800/80 text-[10px] text-slate-300">
+          <span>
+            Ritmo {liveProductionPace.fromLiveElapsed ? 'en vivo' : 'estimado'}:
+          </span>
+          <span className="font-mono font-bold text-emerald-300">
+            {liveProductionPace.secPerPiece} s/u. · {liveProductionPace.piecesPerMin} u./min
+          </span>
+        </div>
+      )}
+
+      <details className="rounded-lg bg-slate-950/70 border border-slate-800 px-2.5 py-1.5 text-[10px]">
+        <summary className="cursor-pointer select-none font-semibold text-slate-300 hover:text-white flex items-center justify-between">
+          <span>Calibración de tiempo y corridas reales ▾</span>
+          <span className="font-mono text-cyan-300">
+            ×{motionCalibration.empiricalTimeMultiplier.toFixed(2)}
+          </span>
+        </summary>
+        <div className="pt-2 space-y-2 text-slate-300">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {isTauri() && (
+              <button
+                type="button"
+                onClick={() => {
+                  void syncHardwareCalibrationAndFiles(
+                    workbenchConfig.ruidaIpAddress,
+                    workbenchConfig.ruidaPort
+                  );
+                  onNotify('Sincronizando aceleraciones reales desde Vank 9060...');
+                }}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 font-semibold"
+              >
+                Sincronizar Vank
+              </button>
+            )}
+            {Math.abs(motionCalibration.empiricalTimeMultiplier - 1) > 0.005 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMotionCalibration((prev) => resetMotionEmpiricalMultiplier(prev));
+                  onNotify('Factor empírico del cronómetro restablecido a ×1.00.');
+                }}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 font-semibold"
+              >
+                Reset ×1.00
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setMachineTimer((prev) => toggleManualZeroAlert(prev))}
+              className={`px-2 py-1 rounded border font-semibold ${
+                machineTimer.autoAlertOnManualZero
+                  ? 'bg-emerald-950/70 border-emerald-600/60 text-emerald-300'
+                  : 'bg-slate-900 border-slate-700 text-slate-400'
+              }`}
+              title="Sonar alerta en modo manual cuando la cuenta regresiva llega a 00:00"
+            >
+              {machineTimer.autoAlertOnManualZero
+                ? '✓ Alerta 00:00 manual'
+                : 'Alerta 00:00 manual'}
+            </button>
+          </div>
+          {Object.values(rememberedFileEstimates).length > 0 && (
+            <div className="space-y-1 border-t border-slate-800/80 pt-1.5">
+              <div className="text-[9px] uppercase tracking-wider text-slate-400">
+                Últimas corridas recordadas
+              </div>
+              <div className="space-y-0.5 max-h-20 overflow-y-auto">
+                {Object.values(rememberedFileEstimates)
+                  .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+                  .slice(0, 4)
+                  .map((rec) => (
+                    <div
+                      key={rec.fileName}
+                      className="flex items-center justify-between font-mono text-[10px] text-slate-300"
+                    >
+                      <span className="truncate max-w-[160px] text-cyan-200">
+                        {rec.fileName}
+                      </span>
+                      <span>
+                        {rec.totalPieces} u. · {formatDurationTimer(rec.estimatedTotalSec)}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </details>
+    </div>
+  );
+
   const fileQueuePanel = (
     <FileQueuePanel
       queue={fileQueue}
@@ -2818,7 +3018,36 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                 </div>
               )}
 
-              <div className="flex items-center gap-1 font-mono text-[10px] bg-slate-900/90 border border-slate-800 px-2 py-0.5 rounded whitespace-nowrap">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetKey = (
+                    activeVankFileName ||
+                    workbenchConfig.ruidaJobName ||
+                    projectName ||
+                    'ASTRA01'
+                  )
+                    .trim()
+                    .toUpperCase();
+                  const estSec = Math.max(10, Math.round(simulation.totalDurationSec));
+                  if (machineTimer.phase === 'idle') {
+                    setMachineTimer((prev) =>
+                      armJobTimerWatch(prev, {
+                        jobName: targetKey,
+                        totalPieces: validation.totalPieces,
+                        estimatedTotalSec: estSec,
+                      })
+                    );
+                  } else {
+                    setMachineTimer((prev) => ({
+                      ...prev,
+                      popupMinimized: false,
+                    }));
+                  }
+                }}
+                title={`Desglose estimado — Grabado: ${formatDuration(simulation.engraveDurationSec)} · Agujeros: ${formatDuration(simulation.holesDurationSec)} · Corte: ${formatDuration(simulation.outerCutDurationSec)} · Vacío G0: ${formatDuration(simulation.rapidDurationSec)} (×${motionCalibration.empiricalTimeMultiplier.toFixed(2)}). Clic para abrir Cronómetro Vank.`}
+                className="flex items-center gap-1 font-mono text-[10px] bg-slate-900/90 hover:bg-slate-800 border border-slate-800 px-2 py-0.5 rounded whitespace-nowrap transition-colors"
+              >
                 <span className="text-cyan-300 font-bold">
                   {validation.totalPieces} u.
                 </span>
@@ -2826,7 +3055,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                 <span className="text-emerald-400 font-bold">
                   {formatDuration(simulation.totalDurationSec)}
                 </span>
-              </div>
+              </button>
             </div>
           </div>
 
@@ -6841,6 +7070,8 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
             </div>
           </div>
 
+          {timerBreakdownAndCalibrationPanel}
+
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -7073,7 +7304,9 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5">
+            {timerBreakdownAndCalibrationPanel}
+
+            <div className="grid grid-cols-4 gap-1.5">
               <button
                 type="button"
                 onClick={() =>
@@ -7100,15 +7333,23 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  setMachineTimer((prev) => ({
-                    ...prev,
-                    estimatedTotalSec: prev.estimatedTotalSec + 60,
-                  }))
+                  setMachineTimer((prev) => adjustTimerEstimatedSec(prev, -60))
+                }
+                className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold text-[11px] flex items-center justify-center"
+                title="Restar 1 minuto al estimado"
+              >
+                −1 min
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setMachineTimer((prev) => adjustTimerEstimatedSec(prev, 60))
                 }
                 className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 font-bold text-[11px] flex items-center justify-center gap-1"
+                title="Sumar 1 minuto al estimado"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>+1 min</span>
+                <span>1 min</span>
               </button>
               <button
                 type="button"
