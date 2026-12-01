@@ -1,3 +1,6 @@
+import { getImportedPieceGroups, setImportedQuantity } from '../core/workbench/importedQuantity';
+import { DEFAULT_ENGRAVING } from '../core/image/engravingQuality';
+import { EngravingQualityControl } from './EngravingQualityControl';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import {
@@ -131,6 +134,7 @@ import {
   armJobTimerWatch,
   computeLiveTimerSnapshot,
   createInitialJobTimerState,
+  classifyIdleFinish,
   finishJobTimerExecution,
   formatDurationTimer,
   MachineJobTimerState,
@@ -141,6 +145,21 @@ import {
   startJobTimerExecution,
 } from '../core/workbench/jobTimerAlert';
 import {
+  addFileToQueue,
+  clearFinishedFromQueue,
+  completeQueueFile,
+  computeQueueSnapshot,
+  markQueueFileRunning,
+  QueuedJobFile,
+  removeFileFromQueue,
+} from '../core/workbench/jobQueue';
+import { FileQueuePanel } from './FileQueuePanel';
+import { TimeSavingsPanel } from './TimeSavingsPanel';
+import { RemnantOptimizerPanel } from './RemnantOptimizerPanel';
+import { evaluateRemnantArrangements } from '../core/workbench/remnantOptimizer';
+import { evaluateJointLayout } from '../core/workbench/jointLayout';
+import { evaluateTimeSavingOptions } from '../core/workbench/timeSavings';
+import {
   applyExtremeMaterialSavingToWorkbench,
   applyWorkbenchLayersToMaterialProfile,
   autoArrangeWorkbenchJobs,
@@ -149,6 +168,7 @@ import {
   createWorkbenchJobFromOrder,
   createWorkbenchJobFromUploadedLogo,
   fillLastRowFreeSlotsInWorkbench,
+  getWorkbenchJobSpacingByShape,
   reorderWorkbenchJob,
   simulateWorkbenchToolpath,
   sortWorkbenchJobsBySpatialOrder,
@@ -178,6 +198,7 @@ import {
   WorkbenchLayerConfig,
   WorkbenchTravelOrder,
 } from '../core/workbench/workbenchTypes';
+import { getRecommendedSpacingForDesign } from '../core/geometry/sharedCuts';
 
 interface VankWorkbenchModalProps {
   design: LabelDesign;
@@ -322,6 +343,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
     createInitialJobTimerState()
   );
   const [timerNowMs, setTimerNowMs] = useState<number>(() => Date.now());
+  const [fileQueue, setFileQueue] = useState<QueuedJobFile[]>([]);
   const [machineLiveStatus, setMachineLiveStatus] = useState<{
     reachable: boolean;
     latencyMs?: number | null;
@@ -349,6 +371,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
   const rasterMasksRef = useRef<Map<string, RasterScanlineMask>>(new Map());
   const [preparedRasterVersion, setPreparedRasterVersion] = useState<number>(0);
 
+  const firstIdlePollAtRef = useRef<number | null>(null);
   const consecutiveIdlePollsRef = useRef<number>(0);
   const alertedCompletionRef = useRef<boolean>(false);
   const hardwareRunWasPausedRef = useRef<boolean>(false);
@@ -371,6 +394,22 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
     () => workbenchJobs.find((j) => j.id === selectedJobId) ?? workbenchJobs[0] ?? null,
     [workbenchJobs, selectedJobId]
   );
+
+  const [importedQtyDraft, setImportedQtyDraft] = useState('');
+  const [updatingImportedQuantity, setUpdatingImportedQuantity] = useState(false);
+  useEffect(() => {
+    if (selectedJob) setImportedQtyDraft(String(selectedJob.pieceCount));
+  }, [selectedJob?.id, selectedJob?.pieceCount]);
+  const applyImportedQuantity = async () => {
+    if (!selectedJob || updatingImportedQuantity) return;
+    setUpdatingImportedQuantity(true);
+    try {
+      const next = await setImportedQuantity(selectedJob, Number(importedQtyDraft));
+      onUpdateJobs(workbenchJobs.map(j => j.id === selectedJob.id ? next : j));
+      onNotify(`Cantidad aplicada: ${next.pieceCount} etiquetas, con sus cortes y grabados. Se mantienen tamaño y posición.`);
+    } catch (error) { onNotify((error as Error).message); }
+    finally { setUpdatingImportedQuantity(false); }
+  };
 
   // Estado editable para dimensiones y distribución en mesa sin rebotes al borrar dígitos
   const [jobWidthStr, setJobWidthStr] = useState<string>('');
@@ -532,7 +571,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
     return () => window.clearInterval(interval);
   }, [isPlayingSim]);
 
-  // Cronómetro en vivo (tick cada 1s) cuando la máquina está grabando/cortando o en pausa
+  // Cronómetro en vivo (sin confundir el fin estimado con el fin real) cuando la máquina está grabando/cortando o en pausa
   useEffect(() => {
     if (machineTimer.phase !== 'running' && machineTimer.phase !== 'paused') {
       return;
@@ -541,22 +580,15 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
     const id = window.setInterval(() => {
       const now = Date.now();
       setTimerNowMs(now);
-      setMachineTimer((prev) => {
-        if (
-          prev.phase === 'running' &&
-          prev.source === 'manual' &&
-          prev.autoAlertOnManualZero
-        ) {
-          const snap = computeLiveTimerSnapshot(prev, now);
-          if (snap.remainingSec <= 0) {
-            return finishJobTimerExecution(prev, now);
-          }
-        }
-        return prev;
-      });
     }, 1000);
     return () => window.clearInterval(id);
   }, [machineTimer.phase]);
+
+  // La cola sigue al cronómetro: cuando la controladora arranca un archivo de la cola, lo marca en curso.
+  useEffect(() => {
+    if (machineTimer.phase !== 'running' || machineTimer.startedAtMs === null) return;
+    setFileQueue((q) => markQueueFileRunning(q, machineTimer.jobName, machineTimer.startedAtMs ?? Date.now()));
+  }, [machineTimer.phase, machineTimer.startedAtMs, machineTimer.jobName]);
 
   // Disparo único de alerta sonora, notificación macOS y auto-aprendizaje empírico de tiempo
   useEffect(() => {
@@ -567,6 +599,11 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
     if (alertedCompletionRef.current) return;
     alertedCompletionRef.current = true;
 
+    if (!machineTimer.completionConfirmed) {
+      onNotify('La máquina quedó inactiva. Confirmá si completó el trabajo o si fue detenido; este tiempo todavía no se usa para calibrar.');
+      return;
+    }
+
     const snap = computeLiveTimerSnapshot(
       machineTimer,
       machineTimer.finishedAtMs ?? Date.now()
@@ -574,6 +611,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
 
     if (
       machineTimer.source === 'hardware' &&
+      machineTimer.startedFromArmed &&
       !hardwareRunWasPausedRef.current &&
       snap.elapsedSec >= 8 &&
       machineTimer.estimatedTotalSec >= 8
@@ -593,6 +631,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
       }
     }
 
+    setFileQueue((q) => completeQueueFile(q, machineTimer.jobName, snap.elapsedSec, true));
     const elapsedText = formatDurationTimer(snap.elapsedSec);
     if (machineTimer.soundEnabled) {
       playWorkshopCompletionAlertChime();
@@ -748,128 +787,152 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
     }
 
     let cancelled = false;
+    let inFlight = false;
     const poll = async () => {
-      const st = await queryVankRuidaMachineStatus({ ip, port });
-      if (cancelled) return;
-      setMachineLiveStatus({
-        reachable: st.reachable,
-        latencyMs: st.latency_ms,
-      });
-      if (!st.reachable) return;
-
-      const syncKey = `${ip}:${port}`;
-      if (hardwareSyncedKeyRef.current !== syncKey) {
-        hardwareSyncedKeyRef.current = syncKey;
-        void syncHardwareCalibrationAndFiles(ip, port);
-      }
-
-      const now = Date.now();
-
-      // Ignorar pulsaciones de FRAME/Encuadre: solo iniciar cronómetro en corte/grabado real
-      const isExecutingLaserJob = st.is_running && !st.is_framing && !st.is_paused;
-
-      if (isExecutingLaserJob) {
-        // Si venimos de idle/armed/finished, refrescar archivos en memoria de la controladora sin bloquear el pop-up
-        const currentFiles = ruidaControllerFilesRef.current;
-        const candidateName = (
-          activeVankFileNameRef.current ||
-          (currentFiles.length > 0 ? currentFiles[currentFiles.length - 1].name : '') ||
-          ruidaJobNameRef.current ||
-          projectNameRef.current ||
-          'Vank 9060'
-        )
-          .trim()
-          .toUpperCase();
-
-        setMachineTimer((prev) => {
-          if (prev.phase === 'idle' || prev.phase === 'armed' || prev.phase === 'finished') {
-            consecutiveIdlePollsRef.current = 0;
-            hardwareRunWasPausedRef.current = false;
-
-            const remembered = candidateName
-              ? rememberedEstimatesRef.current[candidateName]
-              : undefined;
-            const simTotal = Math.max(
-              10,
-              Math.round(simulationRef.current.totalDurationSec)
-            );
-            const resolvedName =
-              prev.phase === 'armed'
-                ? prev.jobName
-                : remembered?.fileName || candidateName || prev.jobName;
-            const resolvedPieces =
-              prev.phase === 'armed' && prev.totalPieces > 0
-                ? prev.totalPieces
-                : remembered?.totalPieces || validationRef.current.totalPieces;
-            const resolvedEstSec =
-              prev.phase === 'armed' && prev.estimatedTotalSec > 0
-                ? prev.estimatedTotalSec
-                : remembered?.estimatedTotalSec || simTotal;
-
-            // Consultar archivos recientes en segundo plano por si otro archivo fue elegido en panel/USB
-            void listVankRuidaFiles({ ip, port }).then((filesRes) => {
-              if (cancelled || !filesRes.reachable || filesRes.files.length === 0) return;
-              setRuidaControllerFiles(filesRes.files);
-              const latestName =
-                filesRes.files[filesRes.files.length - 1].name.trim().toUpperCase();
-              if (!activeVankFileNameRef.current && latestName) {
-                setActiveVankFileName(latestName);
-              }
-            });
-
-            return startJobTimerExecution(
-              prev,
-              {
-                source: 'hardware',
-                jobName: resolvedName,
-                totalPieces: resolvedPieces,
-                estimatedTotalSec: resolvedEstSec,
-              },
-              now
-            );
-          }
-          if (prev.phase === 'paused') {
-            consecutiveIdlePollsRef.current = 0;
-            return resumeJobTimerExecution(prev, now);
-          }
-          if (prev.phase === 'running') {
-            consecutiveIdlePollsRef.current = 0;
-          }
-          return prev;
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const st = await queryVankRuidaMachineStatus({ ip, port });
+        if (cancelled) return;
+        setMachineLiveStatus({
+          reachable: st.reachable,
+          latencyMs: st.latency_ms,
         });
-        return;
-      }
+        if (!st.reachable) {
+          consecutiveIdlePollsRef.current = 0;
+          firstIdlePollAtRef.current = null;
+          hardwareRunWasPausedRef.current = true;
+          return;
+        }
 
-      if (st.is_paused) {
-        setMachineTimer((prev) => {
-          if (prev.phase === 'running') {
-            consecutiveIdlePollsRef.current = 0;
-            hardwareRunWasPausedRef.current = true;
-            return pauseJobTimerExecution(prev, now);
-          }
-          return prev;
-        });
-        return;
-      }
+        const syncKey = `${ip}:${port}`;
+        if (hardwareSyncedKeyRef.current !== syncKey) {
+          hardwareSyncedKeyRef.current = syncKey;
+          void syncHardwareCalibrationAndFiles(ip, port);
+        }
 
-      // Máquina inactiva (terminó o se presionó STOP)
-      if (!st.is_running && !st.is_framing) {
-        setMachineTimer((prev) => {
-          if (
-            prev.source === 'hardware' &&
-            (prev.phase === 'running' || prev.phase === 'paused')
-          ) {
-            const elapsedMs = prev.startedAtMs ? now - prev.startedAtMs : 0;
-            if (elapsedMs >= 2500) {
-              consecutiveIdlePollsRef.current += 1;
-              if (consecutiveIdlePollsRef.current >= 2) {
-                return finishJobTimerExecution(prev, now);
+        const now = Date.now();
+
+        // Ignorar pulsaciones de FRAME/Encuadre: solo iniciar cronómetro en corte/grabado real
+        const isExecutingLaserJob = st.is_running && !st.is_framing && !st.is_paused;
+
+        if (isExecutingLaserJob) {
+          // Si venimos de idle/armed/finished, refrescar archivos en memoria de la controladora sin bloquear el pop-up
+          const currentFiles = ruidaControllerFilesRef.current;
+          const candidateName = (
+            activeVankFileNameRef.current ||
+            (currentFiles.length > 0 ? currentFiles[currentFiles.length - 1].name : '') ||
+            ruidaJobNameRef.current ||
+            projectNameRef.current ||
+            'Vank 9060'
+          )
+            .trim()
+            .toUpperCase();
+
+          setMachineTimer((prev) => {
+            if (prev.phase === 'idle' || prev.phase === 'armed' || prev.phase === 'finished') {
+              consecutiveIdlePollsRef.current = 0;
+              firstIdlePollAtRef.current = null;
+              hardwareRunWasPausedRef.current = false;
+
+              const remembered = candidateName
+                ? rememberedEstimatesRef.current[candidateName]
+                : undefined;
+              const simTotal = Math.max(
+                10,
+                Math.round(simulationRef.current.totalDurationSec)
+              );
+              const resolvedName =
+                prev.phase === 'armed'
+                  ? prev.jobName
+                  : remembered?.fileName || candidateName || prev.jobName;
+              const resolvedPieces =
+                prev.phase === 'armed' && prev.totalPieces > 0
+                  ? prev.totalPieces
+                  : remembered?.totalPieces || validationRef.current.totalPieces;
+              const resolvedEstSec =
+                prev.phase === 'armed' && prev.estimatedTotalSec > 0
+                  ? prev.estimatedTotalSec
+                  : remembered?.estimatedTotalSec || simTotal;
+
+              // Consultar archivos recientes en segundo plano por si otro archivo fue elegido en panel/USB
+              void listVankRuidaFiles({ ip, port }).then((filesRes) => {
+                if (cancelled || !filesRes.reachable || filesRes.files.length === 0) return;
+                setRuidaControllerFiles(filesRes.files);
+                const latestName =
+                  filesRes.files[filesRes.files.length - 1].name.trim().toUpperCase();
+                if (!activeVankFileNameRef.current && latestName) {
+                  setActiveVankFileName(latestName);
+                }
+              });
+
+              return startJobTimerExecution(
+                prev,
+                {
+                  source: 'hardware',
+                  jobName: resolvedName,
+                  totalPieces: resolvedPieces,
+                  estimatedTotalSec: resolvedEstSec,
+                },
+                now
+              );
+            }
+            if (prev.phase === 'paused') {
+              consecutiveIdlePollsRef.current = 0;
+              firstIdlePollAtRef.current = null;
+              return resumeJobTimerExecution(prev, now);
+            }
+            if (prev.phase === 'running') {
+              consecutiveIdlePollsRef.current = 0;
+              firstIdlePollAtRef.current = null;
+            }
+            return prev;
+          });
+          return;
+        }
+
+        if (st.is_paused) {
+          setMachineTimer((prev) => {
+            if (prev.phase === 'running') {
+              consecutiveIdlePollsRef.current = 0;
+              firstIdlePollAtRef.current = null;
+              hardwareRunWasPausedRef.current = true;
+              return pauseJobTimerExecution(prev, now);
+            }
+            return prev;
+          });
+          return;
+        }
+
+        // Máquina inactiva (terminó o se presionó STOP)
+        if (!st.is_running && !st.is_framing) {
+          firstIdlePollAtRef.current ??= now;
+          consecutiveIdlePollsRef.current += 1;
+          const idleDetectedAt = firstIdlePollAtRef.current;
+          const idleConfirmed = consecutiveIdlePollsRef.current >= 2;
+          setMachineTimer((prev) => {
+            if (
+              prev.source === 'hardware' &&
+              (prev.phase === 'running' || prev.phase === 'paused')
+            ) {
+              const elapsedMs = prev.startedAtMs ? now - prev.startedAtMs : 0;
+              if (elapsedMs >= 2500) {
+                if (idleConfirmed) {
+                  // Cerca del estimado = terminó solo; muy por debajo = lo detuvieron; en el medio se pregunta.
+                  const ranSec = computeLiveTimerSnapshot(prev, idleDetectedAt).elapsedSec;
+                  const verdict = classifyIdleFinish(ranSec, prev.estimatedTotalSec);
+                  return finishJobTimerExecution(prev, idleDetectedAt, verdict === 'completed');
+                }
               }
             }
-          }
-          return prev;
-        });
-      }
+            return prev;
+          });
+        }
+      } catch {
+        consecutiveIdlePollsRef.current = 0;
+        firstIdlePollAtRef.current = null;
+        hardwareRunWasPausedRef.current = true;
+      } finally { inFlight = false; }
     };
 
     void poll();
@@ -883,6 +946,29 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
   const liveTimerSnapshot = useMemo(
     () => computeLiveTimerSnapshot(machineTimer, timerNowMs),
     [machineTimer, timerNowMs]
+  );
+
+  const queueSnapshot = useMemo(
+    () => computeQueueSnapshot(fileQueue, machineTimer.phase === 'running' || machineTimer.phase === 'paused' ? liveTimerSnapshot.elapsedSec : 0, timerNowMs),
+    [fileQueue, machineTimer.phase, liveTimerSnapshot.elapsedSec, timerNowMs]
+  );
+  const addCurrentFileToQueue = () => {
+    const key = (activeVankFileName || workbenchConfig.ruidaJobName || projectName || 'ASTRA01').trim().toUpperCase();
+    setFileQueue((q) => addFileToQueue(q, {
+      fileName: key,
+      totalPieces: validation.totalPieces,
+      estimatedSec: Math.max(10, Math.round(simulation.totalDurationSec)),
+    }));
+  };
+  const fileQueuePanel = (
+    <FileQueuePanel
+      queue={fileQueue}
+      snapshot={queueSnapshot}
+      formatDuration={formatDurationTimer}
+      onRemove={(id) => setFileQueue((q) => removeFileFromQueue(q, id))}
+      onClearFinished={() => setFileQueue((q) => clearFinishedFromQueue(q))}
+      onAddCurrent={addCurrentFileToQueue}
+    />
   );
 
   // Segmento activo y posición instantánea del cabezal láser durante la simulación
@@ -912,6 +998,69 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
     );
     return activeSeg.points[ptIdx];
   }, [activeSimulatedSegment, simulation.totalDurationSec, simProgress, validation.jobOriginPointMm]);
+
+  // Aplica un acomodo elegido sin que el reacomodo automático lo vuelva a cambiar; si no entra junto a los demás trabajos, no lo aplica.
+  const applyRemnantArrangement = (next: WorkbenchJobItem[], cfg: WorkbenchConfig, label?: string): boolean => {
+    const visible = next.filter((j) => j.visible && j.instances.length > 0);
+    const placed =
+      visible.length > 1
+        ? autoArrangeWorkbenchJobs(next, cfg, cfg.savingPreset === 'extreme_zero_waste' ? 1.5 : 2, false)
+        : next.map((j) => ({
+            ...j,
+            xMm: roundMm(cfg.sheetOffsetXMm + cfg.sheetSafetyMarginMm),
+            yMm: roundMm(cfg.sheetOffsetYMm + cfg.sheetSafetyMarginMm),
+          }));
+    const check = validateWorkbenchState(placed, cfg);
+    if (!check.isValidForExport && validationRef.current.isValidForExport) {
+      onNotify('Ese acomodo no entra junto con los otros trabajos del retazo; no se aplicó.');
+      return false;
+    }
+    onUpdateJobs(placed);
+    if (label) onNotify(label);
+    return true;
+  };
+
+  // Al cambiar la medida del retazo, acomoda cada trabajo con el equilibrado entre aprovechamiento y velocidad.
+  const remnantDimsKey = `${workbenchConfig.sheetWidthMm}x${workbenchConfig.sheetHeightMm}`;
+  const lastRemnantDimsRef = useRef(remnantDimsKey);
+  useEffect(() => {
+    if (lastRemnantDimsRef.current === remnantDimsKey) return;
+    lastRemnantDimsRef.current = remnantDimsKey;
+    if (workbenchConfig.autoOptimizeRemnant === false) return;
+    const timeoutId = window.setTimeout(() => {
+      try {
+        // Con varios archivos, lo mejor es acomodarlos juntos para que compartan líneas de barrido.
+        const joint = evaluateJointLayout(workbenchJobs, workbenchConfig, motionCalibration, rasterMasksRef.current);
+        if (joint) {
+          const applied = joint.apply();
+          const check = validateWorkbenchState(applied.jobs, applied.config);
+          if (check.isValidForExport || !validationRef.current.isValidForExport) {
+            onUpdateConfig(applied.config);
+            onUpdateJobs(applied.jobs);
+            onNotify(`Acomodo conjunto para el retazo ${Math.round(workbenchConfig.sheetWidthMm)} × ${Math.round(workbenchConfig.sheetHeightMm)} mm · ${joint.label}`);
+            return;
+          }
+        }
+        const report = evaluateRemnantArrangements(workbenchJobs, workbenchConfig, motionCalibration, rasterMasksRef.current);
+        let next = workbenchJobs;
+        const notes: string[] = [];
+        for (const j of report.jobs) {
+          const best = j.arrangements[0];
+          if (!best || best.isCurrent) continue;
+          const better = best.savedSec > Math.max(10, j.current.timeSec * 0.02) || best.usedAreaPercent < j.current.usedAreaPercent * 0.98;
+          if (!better) continue;
+          next = best.apply(next);
+          notes.push(`${j.jobName}: ${best.label}`);
+        }
+        if (notes.length > 0) {
+          applyRemnantArrangement(next, workbenchConfig, `Acomodo optimizado para el retazo ${report.retazoLabel} · ${notes.join(' · ')}`);
+        }
+      } catch {
+        // Si el cálculo falla se conserva el acomodo que dejó el reacomodo normal.
+      }
+    }, 700);
+    return () => window.clearTimeout(timeoutId);
+  }, [remnantDimsKey]);
 
   // Aplicar medidas personalizadas de plancha o retazo (y reacomodar trabajos al nuevo ancho)
   const handleUpdateSheetDimensions = (
@@ -968,8 +1117,12 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
         }
         incomingJobs.push(...res.jobs);
         const engTotal = res.summary.engravePathCount + res.summary.rasterCount;
+        const firstJob = res.jobs[0];
+        const shapeNote = firstJob
+          ? ` · ${getWorkbenchJobSpacingByShape(firstJob).label}`
+          : '';
         summaries.push(
-          `${file.name} (${res.summary.widthMm}×${res.summary.heightMm} mm · ${engTotal}G/${res.summary.holeContourCount}A/${res.summary.cutContourCount}C)`
+          `${file.name} (${res.summary.widthMm}×${res.summary.heightMm} mm · ${engTotal}G/${res.summary.holeContourCount}A/${res.summary.cutContourCount}C${shapeNote})`
         );
       }
 
@@ -1078,6 +1231,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               contentBoundsNormalized: parsed.contentBoundsNormalized,
             };
 
+            const uploadSpacingSvg = getRecommendedSpacingForDesign(design);
             const newJob = createWorkbenchJobFromUploadedLogo({
               logoName: cleanName,
               clientName: cleanName,
@@ -1087,8 +1241,8 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               shape: design.shape,
               holePreset: design.holes.preset,
               quantity: Math.min(200, Math.max(10, nesting.config.requestedQuantity || 50)),
-              gapXMm: nesting.config.gapXMm,
-              gapYMm: nesting.config.gapYMm,
+              gapXMm: uploadSpacingSvg.gapXMm,
+              gapYMm: uploadSpacingSvg.gapYMm,
               existingJobs: currentList,
               config: nextCfg,
             });
@@ -1122,6 +1276,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
             options: DEFAULT_IMAGE_PROCESSING,
           });
 
+          const uploadSpacingRaster = getRecommendedSpacingForDesign(design);
           const newJob = createWorkbenchJobFromUploadedLogo({
             logoName: cleanName,
             clientName: cleanName,
@@ -1131,8 +1286,8 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
             shape: design.shape,
             holePreset: design.holes.preset,
             quantity: Math.min(200, Math.max(10, nesting.config.requestedQuantity || 50)),
-            gapXMm: nesting.config.gapXMm,
-            gapYMm: nesting.config.gapYMm,
+            gapXMm: uploadSpacingRaster.gapXMm,
+            gapYMm: uploadSpacingRaster.gapYMm,
             existingJobs: currentList,
             config: nextCfg,
           });
@@ -1564,15 +1719,15 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
         },
         holes: {
           speedMmPerSec: hol.speedMmPerSec ?? 20,
-          maxPowerPercent: hol.maxPowerPercent ?? 55,
-          minPowerPercent: hol.minPowerPercent ?? 45,
+          maxPowerPercent: hol.maxPowerPercent ?? 100,
+          minPowerPercent: hol.minPowerPercent ?? hol.maxPowerPercent ?? 100,
           passes: hol.passes,
           airAssist: hol.airAssist,
         },
         cut: {
           speedMmPerSec: cut.speedMmPerSec ?? 20,
-          maxPowerPercent: cut.maxPowerPercent ?? 60,
-          minPowerPercent: cut.minPowerPercent ?? 50,
+          maxPowerPercent: cut.maxPowerPercent ?? 100,
+          minPowerPercent: cut.minPowerPercent ?? cut.maxPowerPercent ?? 100,
           passes: cut.passes,
           airAssist: cut.airAssist,
           kerfOffsetMm: cut.kerfOffsetMm ?? 0,
@@ -1904,6 +2059,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setFileQueue((q) => addFileToQueue(q, { fileName: jobKey, totalPieces: compiled.totalPieces, estimatedSec: exactEstSec }));
         setMachineTimer((prev) =>
           armJobTimerWatch(prev, {
             jobName: jobKey,
@@ -1932,6 +2088,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
         workbenchConfig.ruidaPort
       );
 
+      setFileQueue((q) => addFileToQueue(q, { fileName: jobKey, totalPieces: compiled.totalPieces, estimatedSec: exactEstSec }));
       setMachineTimer((prev) =>
         armJobTimerWatch(prev, {
           jobName: jobKey,
@@ -1987,6 +2144,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
         updatedAtMs: Date.now(),
       });
       setRememberedFileEstimates(loadRememberedFileEstimates());
+      setFileQueue((q) => addFileToQueue(q, { fileName: jobKey, totalPieces: compiled.totalPieces, estimatedSec: Math.max(10, Math.round(exactSim.totalDurationSec)) }));
       const blob = new Blob([compiled.rdBytes], { type: 'application/octet-stream' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -2418,7 +2576,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                     ? `${formatDurationTimer(liveTimerSnapshot.remainingSec)} · ${liveTimerSnapshot.progressPercent}%`
                     : machineTimer.phase === 'paused'
                       ? `Pausada (${formatDurationTimer(liveTimerSnapshot.remainingSec)})`
-                      : '¡Pedido Terminado!'}
+                      : machineTimer.completionConfirmed ? '¡Pedido Terminado!' : 'Máquina inactiva'}
             </span>
           </button>
 
@@ -3202,7 +3360,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                   </text>
 
                   {/* Zonas libres aprovechables detectadas en tiempo real */}
-                  {rollMetrics.freeSlotsInLastRow > 0 &&
+                  {rollMetrics.freeSlotsInLastRow > 0 && !workbenchJobs.some(j => j.visible && j.preserveImportedGeometry) &&
                     (() => {
                       const visJobs = workbenchJobs.filter(
                         (j) => j.visible && j.instances.length > 0
@@ -3529,7 +3687,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                             speedMmPerSec: 600,
                             maxPowerPercent: 30,
                             minPowerPercent: 30,
-                            lineIntervalMm: 0.073,
+                            lineIntervalMm: 0.05,
                             passes: 1,
                             airAssist: true,
                             operatorValidated: true,
@@ -3744,8 +3902,8 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                         <label className="block">
                           <span className="text-[10px] text-amber-300 font-semibold block mb-0.5">
                             {layer.mode === 'line'
-                              ? 'Pot. Máx (%)'
-                              : 'Potencia (%)'}
+                              ? 'Pot. 1 Máx (%)'
+                              : 'Potencia 1 (%)'}
                           </span>
                           <input
                             type="number"
@@ -3776,18 +3934,18 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                             </span>
                             <input
                               type="number"
-                              min={0.02}
+                              min={0.025}
                               max={1.0}
-                              step={0.001}
+                              step={0.0001}
                               aria-label={`Intervalo ${layer.code}`}
                               value={layer.lineIntervalMm}
                               onChange={(e) => {
                                 const val = Math.max(
-                                  0.02,
-                                  Math.min(1.0, Number(e.target.value) || 0.073)
+                                  0.025,
+                                  Math.min(1.0, Number(e.target.value) || DEFAULT_ENGRAVING.lineIntervalMm)
                                 );
                                 handleUpdateLayer(layer.cutIndex, {
-                                  lineIntervalMm: roundMm(val, 3),
+                                  lineIntervalMm: roundMm(val, 5),
                                 });
                               }}
                               className="w-full bg-slate-950 border border-slate-700/90 focus:border-cyan-500 rounded-lg px-2 py-1.5 text-xs font-mono font-bold text-cyan-300"
@@ -3797,7 +3955,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                           <>
                             <label className="block">
                               <span className="text-[10px] text-amber-300 font-semibold block mb-0.5">
-                                Pot. Mín (%)
+                                Pot. 1 Mín (%)
                               </span>
                               <input
                                 type="number"
@@ -3850,6 +4008,42 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                         )}
                       </div>
 
+                      {/* POTENCIA 2 (tubo 2): vacío = igual a la Potencia 1 */}
+                      <div className="grid grid-cols-2 gap-2">
+                        {(['minPower2Percent', 'maxPower2Percent'] as const).map((field) => {
+                          const isMax = field === 'maxPower2Percent';
+                          const fallback = isMax
+                            ? layer.maxPowerPercent
+                            : layer.minPowerPercent ?? layer.maxPowerPercent;
+                          return (
+                            <label key={field} className="block">
+                              <span className="text-[10px] text-orange-300 font-semibold block mb-0.5">
+                                {isMax ? 'Pot. 2 Máx (%)' : 'Pot. 2 Mín (%)'}
+                              </span>
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                step={0.5}
+                                aria-label={`Potencia 2 ${isMax ? 'máxima' : 'mínima'} ${layer.code}`}
+                                placeholder={fallback !== null && fallback !== undefined ? `= ${fallback}` : '= Pot. 1'}
+                                value={layer[field] ?? ''}
+                                onChange={(e) =>
+                                  handleUpdateLayer(layer.cutIndex, {
+                                    [field]: e.target.value === '' ? null : Number(e.target.value),
+                                  })
+                                }
+                                className="w-full bg-slate-950 border border-slate-700/90 focus:border-orange-500 rounded-lg px-2 py-1.5 text-xs font-mono font-bold text-white"
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+
+                      {isEngraveLayer && layer.mode !== 'line' && <EngravingQualityControl
+                        intervalMm={layer.lineIntervalMm}
+                        onIntervalChange={lineIntervalMm => handleUpdateLayer(layer.cutIndex, { lineIntervalMm })}
+                        onRestoreDefaults={() => handleUpdateLayer(layer.cutIndex, { ...DEFAULT_ENGRAVING, imageDitherMode: 'threshold' })} />}
                       {/* FILA 3: DESPLEGABLE LIMPIO DE AJUSTES AVANZADOS DE CAPA */}
                       <details className="group pt-1 border-t border-slate-800/80">
                         <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200 flex items-center justify-between select-none">
@@ -3882,6 +4076,28 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                                         e.target.value === ''
                                           ? null
                                           : Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-xs text-white"
+                                />
+                              </label>
+                              <label className="block" title="Corre en X las líneas de retorno del barrido bidireccional para alinear los bordes. Probá de a 0.02–0.05 mm (positivo o negativo) en una muestra.">
+                                <span className="text-[10px] text-slate-400 block">
+                                  Alinear ida/vuelta (mm)
+                                </span>
+                                <input
+                                  type="number"
+                                  min={-0.5}
+                                  max={0.5}
+                                  step={0.01}
+                                  aria-label={`Alinear ida y vuelta ${layer.code}`}
+                                  value={layer.scanOffsetMm ?? 0}
+                                  onChange={(e) =>
+                                    handleUpdateLayer(layer.cutIndex, {
+                                      scanOffsetMm: Math.max(
+                                        -0.5,
+                                        Math.min(0.5, Number(e.target.value) || 0)
+                                      ),
                                     })
                                   }
                                   className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-xs text-white"
@@ -3997,7 +4213,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                               </label>
                               <label className="block">
                                 <span className="text-[10px] text-slate-400 block">
-                                  Overcut (mm)
+                                  Overcut (mm) · 0 = auto
                                 </span>
                                 <input
                                   type="number"
@@ -4125,6 +4341,21 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               </button>
             </div>
 
+            {selectedJob?.preserveImportedGeometry && <div className="p-3 rounded-xl border border-emerald-700 bg-slate-900 space-y-2">
+              <label className="block text-emerald-300 text-xs font-semibold">
+                Cantidad de etiquetas de este archivo
+                <input aria-label="Cantidad de etiquetas del archivo importado" type="number" min={1}
+                  max={getImportedPieceGroups(selectedJob).length} step={1} value={importedQtyDraft}
+                  disabled={updatingImportedQuantity} onChange={e => setImportedQtyDraft(e.target.value)}
+                  className="ml-2 w-24 bg-slate-950 border border-emerald-700 rounded p-2 font-mono" />
+              </label>
+              <p className="text-xs text-slate-400">{getImportedPieceGroups(selectedJob).length} etiquetas detectadas en el original. Los agujeros no cuentan como etiquetas. Conserva las primeras, de arriba hacia abajo, sin achicarlas.</p>
+              <button type="button" disabled={updatingImportedQuantity} onClick={() => void applyImportedQuantity()}
+                className="rounded bg-emerald-700 px-3 py-2 text-xs font-bold text-white">
+                {updatingImportedQuantity ? 'Preparando grabado…' : 'Aplicar cantidad al archivo'}
+              </button>
+            </div>}
+
             {/* Selector rápido de tamaño de plancha / retazo de Ecocuero */}
             <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2 text-xs">
               <div className="flex items-center justify-between gap-2">
@@ -4222,6 +4453,33 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               </div>
             </div>
 
+            <label className="flex items-start gap-2 p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                aria-label="Mantener orientación de las etiquetas"
+                checked={!workbenchConfig.autoRotateForMinRoll}
+                onChange={(e) =>
+                  onUpdateConfig({ ...workbenchConfig, autoRotateForMinRoll: !e.target.checked })
+                }
+                className="mt-0.5 accent-cyan-400"
+              />
+              <span>
+                <span className="font-bold text-white block">Mantener orientación (no girar 90°)</span>
+                El acomodo no gira las etiquetas para que entren más; quedan como las diseñaste, con el
+                grabado en el mismo sentido del barrido. Se aplica al volver a enviar o rearmar la tirada.
+              </span>
+            </label>
+
+            <RemnantOptimizerPanel
+              analyze={() => evaluateRemnantArrangements(workbenchJobs, workbenchConfig, motionCalibration, rasterMasksRef.current)}
+              jobs={workbenchJobs}
+              onApply={(next) => applyRemnantArrangement(next, workbenchConfig, 'Acomodo aplicado.')}
+              autoEnabled={workbenchConfig.autoOptimizeRemnant !== false}
+              onToggleAuto={(enabled) => onUpdateConfig({ ...workbenchConfig, autoOptimizeRemnant: enabled })}
+              formatDuration={formatDuration}
+              retazoLabel={`${Math.round(workbenchConfig.sheetWidthMm / 10)} × ${Math.round(workbenchConfig.sheetHeightMm / 10)} cm`}
+            />
+
             {/* Tarjeta de Aprovechamiento Real de la Plancha / Rollo (Cero Desperdicio) */}
             <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2.5 text-xs">
               <div className="flex items-center justify-between gap-2">
@@ -4316,7 +4574,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               </div>
 
               {/* Aviso contextual de hueco recuperable en última fila */}
-              {rollMetrics.freeSlotsInLastRow > 0 && (
+              {rollMetrics.freeSlotsInLastRow > 0 && !workbenchJobs.some(j => j.visible && j.preserveImportedGeometry) && (
                 <div className="p-2 rounded-lg bg-emerald-950/40 border border-emerald-500/40 flex items-center justify-between gap-2">
                   <div className="text-[11px] text-emerald-200 leading-tight">
                     <span className="font-bold text-emerald-300 block">
@@ -4458,6 +4716,25 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                     </option>
                   </select>
                 </label>
+
+                <TimeSavingsPanel
+                  analyze={() => evaluateTimeSavingOptions(workbenchJobs, workbenchConfig, motionCalibration, rasterMasksRef.current)}
+                  config={workbenchConfig}
+                  onApply={onUpdateConfig}
+                  jobs={workbenchJobs}
+                  onApplyJobs={(next) => applyRemnantArrangement(next, workbenchConfig, 'Forma de grilla aplicada.')}
+                  onApplyJoint={(next) => {
+                    const check = validateWorkbenchState(next.jobs, next.config);
+                    if (!check.isValidForExport && validationRef.current.isValidForExport) {
+                      onNotify('Ese acomodo conjunto no entra en el retazo; no se aplicó.');
+                      return;
+                    }
+                    onUpdateConfig(next.config);
+                    onUpdateJobs(next.jobs);
+                    onNotify('Archivos acomodados lado a lado con barrido compartido.');
+                  }}
+                  formatDuration={formatDuration}
+                />
 
                 <div className="flex items-center justify-between gap-2 text-[10px]">
                   <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer select-none">
@@ -4635,6 +4912,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
 
                     {/* Cantidad y Medidas de la etiqueta de este logo */}
                     <div className="grid grid-cols-3 gap-1.5">
+                      {selectedJob.preserveImportedGeometry ? <div className="text-xs text-slate-400">Cantidad editable arriba, junto al tamaño del retazo.</div> : (
                       <label>
                         <span className="text-[10px] text-emerald-300 font-semibold block">
                           Cantidad (u.)
@@ -4654,7 +4932,8 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                           }
                           className="w-full bg-slate-950 border border-emerald-600/60 rounded px-2 py-1 font-mono text-emerald-300 font-bold"
                         />
-                      </label>
+                      </label>)}
+
                       <label>
                         <span className="text-[10px] text-slate-300 block">
                           Ancho Etiq. (mm)
@@ -5018,6 +5297,35 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                         >
                           Alinear en mesa
                         </button>
+                        {(() => {
+                          const rec = getWorkbenchJobSpacingByShape(selectedJob);
+                          const isSynced =
+                            Math.abs(selectedJob.gapXMm - rec.gapXMm) <= 0.01 &&
+                            Math.abs(selectedJob.gapYMm - rec.gapYMm) <= 0.01;
+                          return (
+                            <button
+                              type="button"
+                              title={`Forma detectada: ${rec.label}. Clic para ajustar Separación X/Y automáticamente.`}
+                              onClick={() => {
+                                handleUpdateSelectedJobDesignOrQty({
+                                  gapXMm: rec.gapXMm,
+                                  gapYMm: rec.gapYMm,
+                                  autoFitColumnsToRoll: true,
+                                });
+                                onNotify(
+                                  `Separación X/Y ajustada automáticamente (${rec.label}).`
+                                );
+                              }}
+                              className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                                isSynced
+                                  ? 'bg-emerald-950/50 border-emerald-600/40 text-emerald-300'
+                                  : 'bg-amber-500/20 hover:bg-amber-500/35 border-amber-400/60 text-amber-200'
+                              }`}
+                            >
+                              {isSynced ? `✓ ${rec.label}` : `⚡ Auto: ${rec.label}`}
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -6572,6 +6880,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               )}
             </button>
           </div>
+          {fileQueuePanel}
         </div>
       )}
 
@@ -6812,6 +7121,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                 <span>Terminó</span>
               </button>
             </div>
+            {fileQueuePanel}
           </div>
         )}
 
@@ -6832,17 +7142,17 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                 Aviso Automático Vank 9060
               </div>
               <h3 className="text-xl font-black text-white">
-                ¡Terminó la máquina de grabar!
+                {machineTimer.completionConfirmed ? '¡Terminó la máquina de grabar!' : 'La máquina quedó inactiva'}
               </h3>
               <p className="text-sm text-slate-300">
                 Pedido <strong className="text-white">{machineTimer.jobName}</strong> (
-                <strong className="text-emerald-300">{machineTimer.totalPieces} u.</strong>) completado.
+                <strong className="text-emerald-300">{machineTimer.totalPieces} u.</strong>) {machineTimer.completionConfirmed ? 'completado.' : 'puede haber terminado o sido detenido.'}
               </p>
             </div>
 
             <div className="grid grid-cols-2 gap-2 p-3 rounded-xl bg-slate-950/90 border border-emerald-800/60 text-xs">
               <div>
-                <div className="text-[10px] text-slate-400 uppercase">Duración Real</div>
+                <div className="text-[10px] text-slate-400 uppercase">Tiempo observado (sin pausas)</div>
                 <div className="text-lg font-black font-mono text-emerald-300 tabular-nums">
                   {formatDurationTimer(liveTimerSnapshot.elapsedSec)}
                 </div>
@@ -6860,6 +7170,23 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                 </div>
               </div>
             </div>
+
+            {!machineTimer.completionConfirmed && <div className="grid grid-cols-2 gap-2">
+              <button type="button"
+                onClick={() => { alertedCompletionRef.current = false; setMachineTimer(prev => finishJobTimerExecution(prev)); }}
+                className="rounded-lg bg-emerald-700 p-2 text-sm font-bold text-white">
+                Terminó completo
+              </button>
+              <button type="button"
+                onClick={() => {
+                  setFileQueue((q) => completeQueueFile(q, machineTimer.jobName, liveTimerSnapshot.elapsedSec, false));
+                  setMachineTimer(createInitialJobTimerState());
+                }}
+                className="rounded-lg bg-amber-700 p-2 text-sm font-bold text-white">
+                Lo detuve yo
+              </button>
+            </div>}
+            {fileQueue.length > 0 && fileQueuePanel}
 
             {autoPowerOffRemainingSec !== null && (
               <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-700/70 text-xs text-rose-200 flex items-center justify-between gap-2">

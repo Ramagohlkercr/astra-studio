@@ -13,7 +13,11 @@ import {
   fitAllElementsToAvailableSpace,
   roundMm,
 } from '../geometry/geometryEngine';
-import { supportsSharedCuts } from '../geometry/sharedCuts';
+import {
+  DetectedCutShapeCategory,
+  getRecommendedSpacingForDesign,
+  supportsSharedCuts,
+} from '../geometry/sharedCuts';
 import { computeNestingLayout } from '../nesting/nestingEngine';
 import { createBlankLabelDesign } from '../projects/projectManager';
 import {
@@ -150,8 +154,8 @@ export function compileJobInstancesGrid(
       const localX = roundMm(cursorX);
       const localY = roundMm(cursorY);
       const compiled = compileLabelGeometry(design, {
-        offsetXMm: localX,
-        offsetYMm: localY,
+        offsetXMm: roundMm(localX + design.kerfCompensationMm / 2),
+        offsetYMm: roundMm(localY + design.kerfCompensationMm / 2),
         rotated90,
         instanceIdPrefix: `wb_p${idx}`,
       });
@@ -189,8 +193,8 @@ export function compileJobInstancesGrid(
         const localX = roundMm(c * (pieceW + safeGapX));
         const localY = roundMm(r * (pieceH + safeGapY));
         const compiled = compileLabelGeometry(design, {
-          offsetXMm: localX,
-          offsetYMm: localY,
+          offsetXMm: roundMm(localX + design.kerfCompensationMm / 2),
+          offsetYMm: roundMm(localY + design.kerfCompensationMm / 2),
           rotated90,
           instanceIdPrefix: `wb_p${idx}`,
         });
@@ -404,7 +408,7 @@ export function createWorkbenchJobFromOrder(params: {
     maxPieces = customQuantity ?? cols * rows;
   }
 
-  const compiledGrid = compileJobInstancesGrid(
+  let compiledGrid = compileJobInstancesGrid(
     design,
     cols,
     rows,
@@ -414,10 +418,35 @@ export function createWorkbenchJobFromOrder(params: {
     maxPieces
   );
 
+  // Una distribución de retazo ya está resuelta: conservar cada posición y giro.
+  const preserveRemnant = mode === 'active_batch' && batch;
+  if (preserveRemnant) {
+    const bounds = batch.occupiedBounds;
+    const instances = batch.placedInstances.map((inst) => {
+      const localX = roundMm(inst.xMm - bounds.minX);
+      const localY = roundMm(inst.yMm - bounds.minY);
+      const compiled = compileLabelGeometry(design, {
+        offsetXMm: localX, offsetYMm: localY, rotated90: inst.rotated90,
+        instanceIdPrefix: `wb_p${inst.instanceIndex}`,
+      });
+      return { instanceIndex: inst.instanceIndex, localXMm: localX, localYMm: localY,
+        widthMm: inst.widthMm, heightMm: inst.heightMm, rotated90: inst.rotated90,
+        engraveItems: compiled.engravingItems, holeContours: compiled.holeContours,
+        cutContour: compiled.outerCutContour };
+    });
+    compiledGrid = { ...compiledGrid, instances, widthMm: bounds.width, heightMm: bounds.height,
+      pieceCount: instances.length, columnsUsed: batch.columnsUsed, rowsUsed: batch.rowsUsed,
+      lastRowEndXMm: bounds.width, lastRowLocalYMm: 0 };
+  }
+
   // Calcular posición inicial en la plancha sin superponerse con trabajos existentes
   const margin = config.sheetSafetyMarginMm;
   let targetX = roundMm(config.sheetOffsetXMm + margin);
   let targetY = roundMm(config.sheetOffsetYMm + margin);
+  if (preserveRemnant) {
+    targetX = roundMm(config.sheetOffsetXMm + batch.occupiedBounds.minX);
+    targetY = roundMm(config.sheetOffsetYMm + batch.occupiedBounds.minY);
+  }
 
   const visibleJobs = existingJobs.filter((j) => j.visible);
   if (visibleJobs.length > 0) {
@@ -452,6 +481,7 @@ export function createWorkbenchJobFromOrder(params: {
     heightMm: compiledGrid.heightMm,
     blockRotationDeg: rotated90 ? 90 : 0,
     pieceCount: compiledGrid.pieceCount,
+    preserveNestingLayout: !!preserveRemnant && !!nesting.mixedOrientations,
     columns: compiledGrid.columnsUsed,
     rows: compiledGrid.rowsUsed,
     gapXMm,
@@ -499,6 +529,8 @@ export function createWorkbenchJobFromUploadedLogo(params: {
   } = params;
 
   const baseDesign = createBlankLabelDesign(widthMm, heightMm, shape);
+  const effectiveGapXMm = gapXMm;
+  const effectiveGapYMm = gapYMm;
   baseDesign.name = logoName;
   baseDesign.holes = {
     ...baseDesign.holes,
@@ -522,8 +554,8 @@ export function createWorkbenchJobFromUploadedLogo(params: {
     ? chooseOptimalRotationForMinRollAdvance(
         baseDesign,
         quantity,
-        gapXMm,
-        gapYMm,
+        effectiveGapXMm,
+        effectiveGapYMm,
         config
       )
     : 0;
@@ -532,7 +564,7 @@ export function createWorkbenchJobFromUploadedLogo(params: {
   const opt = computeOptimalColumnsForSheetWidth(
     baseDesign,
     quantity,
-    gapXMm,
+    effectiveGapXMm,
     rotated90,
     config
   );
@@ -541,8 +573,8 @@ export function createWorkbenchJobFromUploadedLogo(params: {
     baseDesign,
     opt.columns,
     opt.rows,
-    gapXMm,
-    gapYMm,
+    effectiveGapXMm,
+    effectiveGapYMm,
     rotated90,
     quantity
   );
@@ -554,7 +586,7 @@ export function createWorkbenchJobFromUploadedLogo(params: {
   const visibleJobs = existingJobs.filter((j) => j.visible);
   if (visibleJobs.length > 0) {
     const lastJob = visibleJobs[visibleJobs.length - 1];
-    const candidateRightX = roundMm(lastJob.xMm + lastJob.widthMm + Math.max(2, gapXMm));
+    const candidateRightX = roundMm(lastJob.xMm + lastJob.widthMm + Math.max(2, effectiveGapXMm));
     const maxSheetX = config.sheetOffsetXMm + config.sheetWidthMm - margin;
 
     if (candidateRightX + compiledGrid.widthMm <= maxSheetX) {
@@ -565,7 +597,7 @@ export function createWorkbenchJobFromUploadedLogo(params: {
         ...visibleJobs.map((j) => roundMm(j.yMm + j.heightMm))
       );
       targetX = roundMm(config.sheetOffsetXMm + margin);
-      targetY = roundMm(lowestBottomY + Math.max(2, gapYMm));
+      targetY = roundMm(lowestBottomY + Math.max(2, effectiveGapYMm));
     }
   }
 
@@ -584,8 +616,8 @@ export function createWorkbenchJobFromUploadedLogo(params: {
     pieceCount: compiledGrid.pieceCount,
     columns: compiledGrid.columnsUsed,
     rows: compiledGrid.rowsUsed,
-    gapXMm,
-    gapYMm,
+    gapXMm: effectiveGapXMm,
+    gapYMm: effectiveGapYMm,
     firstRowIndentMm: 0,
     lastRowEndXMm: compiledGrid.lastRowEndXMm,
     lastRowLocalYMm: compiledGrid.lastRowLocalYMm,
@@ -780,6 +812,7 @@ export function updateWorkbenchJobDesignAndQuantity(
     const transformed = transformImportedJobGeometry(job, nextW, nextH, targetRot);
     return {
       ...transformed,
+      importedQuantitySource: rotChanged || nextW !== job.widthMm || nextH !== job.heightMm ? undefined : job.importedQuantitySource,
       name: updates.baseName?.trim() || transformed.name,
       clientName: updates.clientName !== undefined ? updates.clientName : transformed.clientName,
     };
@@ -907,6 +940,7 @@ export function updateWorkbenchJobDesignAndQuantity(
   return {
     ...job,
     name: `${rawBaseName} (${compiled.pieceCount} u.)`,
+    preserveNestingLayout: false,
     clientName: updates.clientName !== undefined ? updates.clientName : job.clientName,
     labelDesign: nextDesign,
     columns: compiled.columnsUsed,
@@ -977,7 +1011,7 @@ export function autoArrangeWorkbenchJobs(
         return rawJob;
       }
 
-      if (rawJob.preserveImportedGeometry) {
+      if (rawJob.preserveImportedGeometry || rawJob.preserveNestingLayout) {
         if (currentIndentMm > 0 && currentIndentMm + rawJob.widthMm > usableWidth + 0.01) {
           currentShelfY = roundMm(
             currentShelfY + currentShelfMaxHeight + interJobGapMm
@@ -1127,7 +1161,7 @@ export function autoArrangeWorkbenchJobs(
       return rawJob;
     }
 
-    const job = rawJob.preserveImportedGeometry
+    const job = (rawJob.preserveImportedGeometry || rawJob.preserveNestingLayout)
       ? rawJob
       : optimizeColumnsForRoll
         ? updateWorkbenchJobDesignAndQuantity(
@@ -1166,9 +1200,25 @@ export function autoArrangeWorkbenchJobs(
 }
 
 /**
+ * Detecta la forma de corte real de un trabajo de la mesa y devuelve su separación X/Y recomendada
+ * (0 mm para rectangular, 1 mm para circular/ovalado, 0.5 mm para otros contornos).
+ */
+export function getWorkbenchJobSpacingByShape(job: WorkbenchJobItem): {
+  shapeCategory: DetectedCutShapeCategory;
+  gapXMm: number;
+  gapYMm: number;
+  label: string;
+} {
+  return getRecommendedSpacingForDesign(
+    job.labelDesign,
+    job.instances[0]?.cutContour?.points
+  );
+}
+
+/**
  * Aplica la configuración óptima de Aprovechamiento Máximo de Plancha/Rollo:
  * - Margen perimetral compacto (2 mm)
- * - Separación ultra-compacta entre piezas (0.5 mm, o 0 mm si admite corte compartido)
+ * - Detección automática de forma por trabajo: Rectangular → 0 mm X/Y, Circular → 1 mm X/Y, Otros → 0.5 mm
  * - Evaluación automática de rotación 0° vs 90° por trabajo para menor avance de rollo
  * - Comparación multi-ordenamiento (trabajos más altos primero vs orden original)
  * - Intercalado continuo 2D de bolsillos sin huecos vacíos entre logos.
@@ -1192,19 +1242,19 @@ export function applyExtremeMaterialSavingToWorkbench(
 
   const compactJobs = jobs.map((job) => {
     if (!job.visible || job.locked) return job;
-    const compactGap = 0.5;
+    const { gapXMm: autoGapX, gapYMm: autoGapY } = getWorkbenchJobSpacingByShape(job);
     const bestRot = chooseOptimalRotationForMinRollAdvance(
       job.labelDesign,
       job.pieceCount,
-      compactGap,
-      compactGap,
+      autoGapX,
+      autoGapY,
       nextConfig
     );
     return updateWorkbenchJobDesignAndQuantity(
       job,
       {
-        gapXMm: compactGap,
-        gapYMm: compactGap,
+        gapXMm: autoGapX,
+        gapYMm: autoGapY,
         blockRotationDeg: bestRot,
         autoFitColumnsToRoll: true,
       },
@@ -1671,7 +1721,8 @@ export function analyzeStepMaterialSavings(
   const currentAdvanceCm = roundMm(currentAdvanceMm / 10, 1);
 
   const batchCount = batch?.count ?? nesting.config.requestedQuantity;
-  const freeSlotsInLastRow = Math.max(0, currentCols * currentRows - batchCount);
+  const freeSlotsInLastRow = nesting.config.quantityMode === 'fill_remnant'
+    ? 0 : Math.max(0, currentCols * currentRows - batchCount);
   const freeWidthInLastRowMm = roundMm(
     freeSlotsInLastRow * (nesting.pieceWidthMm + nesting.config.gapXMm),
     1
@@ -1679,9 +1730,10 @@ export function analyzeStepMaterialSavings(
 
   const canUseSharedCuts =
     supportsSharedCuts(design) && design.kerfCompensationMm === 0;
+  const recommendedSpacing = getRecommendedSpacingForDesign(design);
 
-  // Simular configuración de máximo ahorro en toda la plancha
-  const optConfig = buildOptimalSavingNestingConfig(design, nesting.config, false);
+  // Simular configuración de máximo ahorro en toda la plancha según forma detectada
+  const optConfig = buildOptimalSavingNestingConfig(design, nesting.config, canUseSharedCuts);
   const optNesting = computeNestingLayout(design, optConfig);
   const optBatch = optNesting.batches[0];
   const optimizedAdvanceMm = optBatch
@@ -1698,7 +1750,8 @@ export function analyzeStepMaterialSavings(
   const isAlreadyOptimal =
     (nesting.config.layoutMode === 'zero_waste' || nesting.config.layoutMode === 'sheet') &&
     nesting.config.marginLeftMm <= 2.1 &&
-    nesting.config.gapXMm <= 0.51 &&
+    nesting.config.gapXMm <= recommendedSpacing.gapXMm + 0.05 &&
+    nesting.config.gapYMm <= recommendedSpacing.gapYMm + 0.05 &&
     freeSlotsInLastRow === 0 &&
     savedAdvanceMm < 1.0;
 
@@ -1722,6 +1775,7 @@ export function analyzeStepMaterialSavings(
 
 /**
  * Construye una NestingConfig optimizada para máximo aprovechamiento del ancho de plancha/rollo.
+ * Detecta la forma: Rectangular → 0 mm X/Y; Circular → 1 mm X/Y; Otros → 0.5 mm X/Y.
  */
 export function buildOptimalSavingNestingConfig(
   design: LabelDesign,
@@ -1733,7 +1787,8 @@ export function buildOptimalSavingNestingConfig(
     useSharedCutsIfPossible &&
     supportsSharedCuts(design) &&
     design.kerfCompensationMm === 0;
-  const compactGap = canShare ? 0 : 0.5;
+  const recommended = getRecommendedSpacingForDesign(design);
+  const compactGap = canShare ? 0 : recommended.gapXMm;
   const compactMargin = 2.0;
 
   // Evaluar si 0° o 90° consume menor avance vertical Y para la cantidad solicitada
@@ -1858,7 +1913,9 @@ export function evaluateBalancedLayoutPresets(
   currentConfig: NestingConfig
 ): BalancedLayoutPreset[] {
   const compactMargin = 2.0;
-  const compactGap = currentConfig.sharedCutLines ? 0 : 0.5;
+  const compactGap = currentConfig.sharedCutLines
+    ? 0
+    : getRecommendedSpacingForDesign(design).gapXMm;
   const usableW = Math.max(10, currentConfig.sheetWidthMm - compactMargin * 2);
   const kerf = Math.max(0, design.kerfCompensationMm || 0);
 
@@ -2273,12 +2330,23 @@ export function validateWorkbenchState(
   }
 
   for (const job of visibleJobs) {
-    const jMaxX = roundMm(job.xMm + job.widthMm);
-    const jMaxY = roundMm(job.yMm + job.heightMm);
+    let jMinX = job.xMm, jMinY = job.yMm;
+    let jMaxX = roundMm(job.xMm + job.widthMm);
+    let jMaxY = roundMm(job.yMm + job.heightMm);
+    // Validar los contornos que se enviarán, no sólo la caja declarada del trabajo.
+    for (const inst of job.instances) {
+      for (const contour of [inst.cutContour, ...inst.holeContours]) {
+        const bb = contour.boundingBox;
+        jMinX = Math.min(jMinX, job.xMm + bb.minX);
+        jMinY = Math.min(jMinY, job.yMm + bb.minY);
+        jMaxX = Math.max(jMaxX, job.xMm + bb.maxX);
+        jMaxY = Math.max(jMaxY, job.yMm + bb.maxY);
+      }
+    }
 
     if (
-      job.xMm < -0.01 ||
-      job.yMm < -0.01 ||
+      jMinX < -0.001 ||
+      jMinY < -0.001 ||
       jMaxX > config.machineBedWidthMm + 0.01 ||
       jMaxY > config.machineBedHeightMm + 0.01
     ) {
@@ -2289,10 +2357,10 @@ export function validateWorkbenchState(
         message: `El trabajo "${job.name}" supera el límite de tirada de la mesa Vank 9060 (${config.machineBedWidthMm}×${config.machineBedHeightMm} mm). Reducí la cantidad de esta tirada o presioná "Optimizar ${Math.round(config.sheetWidthMm / 10)} cm".`,
       });
     } else if (
-      job.xMm < sheetMinX - 0.01 ||
-      job.yMm < sheetMinY - 0.01 ||
-      jMaxX > sheetMaxX + 0.01 ||
-      jMaxY > sheetMaxY + 0.01
+      jMinX < sheetMinX - 0.001 ||
+      jMinY < sheetMinY - 0.001 ||
+      jMaxX > sheetMaxX + 0.001 ||
+      jMaxY > sheetMaxY + 0.001
     ) {
       outOfSheetJobsCount++;
       issues.push({
@@ -2474,6 +2542,44 @@ function polylineLengthMm(pts: { x: Millimeters; y: Millimeters }[]): Millimeter
  * Simula el recorrido completo del cabezal láser sobre la mesa de la Vank 9060,
  * respetando el orden de prioridad de las capas y calculando tiempos estimados.
  */
+
+type ScanBand = { minX: number; maxX: number; minY: number; maxY: number; activeRowWidthsMm?: number[] };
+
+/**
+ * Las líneas de barrido de trabajos distintos que se superponen en Y se recorren juntas (el compilador las agrupa por
+ * coordenada Y). Parte las bandas en los tramos donde cambia el conjunto de bandas activas y une las que coinciden.
+ */
+export function mergeOverlappingScanBands(bands: ScanBand[]): ScanBand[] {
+  if (bands.length <= 1) return bands;
+  const eps = 1e-6;
+  const ys = Array.from(new Set(bands.flatMap(b => [b.minY, b.maxY]))).sort((a, b) => a - b);
+  const out: ScanBand[] = [];
+  for (let i = 0; i < ys.length - 1; i++) {
+    const y0 = ys[i], y1 = ys[i + 1];
+    if (y1 - y0 < eps) continue;
+    const active = bands.filter(b => b.minY <= y0 + eps && b.maxY >= y1 - eps);
+    if (active.length === 0) continue;
+    if (active.length === 1) {
+      const b = active[0];
+      if (Math.abs(b.minY - y0) < eps && Math.abs(b.maxY - y1) < eps) { out.push(b); continue; }
+      let widths: number[] | undefined;
+      if (b.activeRowWidthsMm && b.activeRowWidthsMm.length > 0) {
+        const n = b.activeRowWidthsMm.length, span = b.maxY - b.minY;
+        const from = Math.max(0, Math.floor(((y0 - b.minY) / span) * n + eps));
+        const to = Math.min(n, Math.ceil(((y1 - b.minY) / span) * n - eps));
+        widths = b.activeRowWidthsMm.slice(from, Math.max(from + 1, to));
+      }
+      out.push({ ...b, minY: y0, maxY: y1, activeRowWidthsMm: widths });
+      continue;
+    }
+    out.push({
+      minX: Math.min(...active.map(b => b.minX)), maxX: Math.max(...active.map(b => b.maxX)),
+      minY: y0, maxY: y1,
+    });
+  }
+  return out;
+}
+
 export function simulateWorkbenchToolpath(
   jobs: WorkbenchJobItem[],
   config: WorkbenchConfig,
@@ -2665,6 +2771,11 @@ export function simulateWorkbenchToolpath(
         return;
       }
 
+      // En "global por capa" con barrido de todas a la vez, el compilador junta las filas de todos los
+      // trabajos en un solo pasaje: la simulación tiene que contarlas igual para que el estimado coincida con el archivo.
+      const mergeAcrossJobs = executionMode === 'global_by_layer' && engraveGrouping === 'all_at_once';
+      if (mergeAcrossJobs && jobIndex !== 0) return;
+      const scopeJobs = mergeAcrossJobs ? visibleJobs : [job];
       const boxItems: Array<{
         minX: number;
         maxX: number;
@@ -2672,7 +2783,8 @@ export function simulateWorkbenchToolpath(
         maxY: number;
         activeRowWidthsMm?: number[];
       }> = [];
-      for (const inst of orderedInstances) {
+      for (const scopeJob of scopeJobs)
+      for (const inst of sortInstancesInTravelOrder(scopeJob.instances, travelOrder)) {
         if (inst.engraveItems.length === 0) continue;
         let minX = Infinity;
         let minY = Infinity;
@@ -2680,10 +2792,10 @@ export function simulateWorkbenchToolpath(
         let maxY = -Infinity;
         let singleRasterWidths: number[] | undefined;
         for (const item of inst.engraveItems) {
-          const itemMinX = job.xMm + item.boundingBox.minX;
-          const itemMinY = job.yMm + item.boundingBox.minY;
-          const itemMaxX = job.xMm + item.boundingBox.maxX;
-          const itemMaxY = job.yMm + item.boundingBox.maxY;
+          const itemMinX = scopeJob.xMm + item.boundingBox.minX;
+          const itemMinY = scopeJob.yMm + item.boundingBox.minY;
+          const itemMaxX = scopeJob.xMm + item.boundingBox.maxX;
+          const itemMaxY = scopeJob.yMm + item.boundingBox.maxY;
           minX = Math.min(minX, itemMinX);
           minY = Math.min(minY, itemMinY);
           maxX = Math.max(maxX, itemMaxX);
@@ -2732,17 +2844,22 @@ export function simulateWorkbenchToolpath(
           const rowKey = Math.round(box.minY * 10);
           const existing = byRow.get(rowKey);
           if (existing) {
+            const alignedRows = Math.abs(existing.minY - box.minY) < .001 && Math.abs(existing.maxY - box.maxY) < .001;
             existing.minX = Math.min(existing.minX, box.minX);
             existing.maxX = Math.max(existing.maxX, box.maxX);
             existing.minY = Math.min(existing.minY, box.minY);
             existing.maxY = Math.max(existing.maxY, box.maxY);
             // Al agrupar varias piezas horizontalmente, la cabeza barre todo el ancho combinado de la banda
-            existing.activeRowWidthsMm = undefined;
+            existing.activeRowWidthsMm = existing.activeRowWidthsMm && box.activeRowWidthsMm &&
+              existing.activeRowWidthsMm.length === box.activeRowWidthsMm.length &&
+              alignedRows
+              ? existing.activeRowWidthsMm.map((w, i) => w > 0 || box.activeRowWidthsMm![i] > 0 ? existing.maxX - existing.minX : 0)
+              : undefined;
           } else {
             byRow.set(rowKey, { ...box });
           }
         }
-        bandsToEmit.push(...byRow.values());
+        bandsToEmit.push(...(mergeAcrossJobs ? mergeOverlappingScanBands(Array.from(byRow.values())) : byRow.values()));
       } else {
         bandsToEmit.push(...boxItems);
       }
@@ -2768,6 +2885,7 @@ export function simulateWorkbenchToolpath(
           },
           motion
         );
+        if (scanStats.scanLinesCount === 0) continue;
         const totalScanDist = roundMm(scanStats.totalScanDistanceMm);
         const totalScanDur = Math.max(0.05, scanStats.durationSec * empiricalScale);
 

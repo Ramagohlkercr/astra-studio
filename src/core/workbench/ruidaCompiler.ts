@@ -10,12 +10,14 @@
  */
 
 import { roundMm } from '../geometry/geometryEngine';
+import { tryResolveSharedCutSegmentsForInstances } from '../geometry/sharedCuts';
 import {
   buildRasterMaskCacheKey,
   getCachedRasterScanlineMask,
   rasterizePolylinesToHorizontalRuns,
   RasterScanlineMask,
 } from './rasterScanlines';
+import { planClosedCutPath, resolveOvercutMm } from './cutPath';
 import {
   sortInstancesInTravelOrder,
   validateWorkbenchState,
@@ -496,6 +498,24 @@ export function compileWorkbenchToRuidaRd(
     return Math.min(maxP, layer.minPowerPercent);
   };
 
+  const resolveRuidaPower2 = (
+    layer: WorkbenchLayerConfig,
+    maxP: number,
+    minP: number
+  ): { min2: number; max2: number } => {
+    const max2 =
+      layer.maxPower2Percent === null || layer.maxPower2Percent === undefined
+        ? maxP
+        : Math.max(0, Math.min(100, layer.maxPower2Percent));
+    let min2 =
+      layer.minPower2Percent === null || layer.minPower2Percent === undefined
+        ? Math.min(minP, max2)
+        : Math.max(0, Math.min(max2, layer.minPower2Percent));
+    const isCutLayer = layer.role === 'CUT' || layer.role === 'HOLES';
+    if (isCutLayer && min2 <= 10 && max2 > 10) min2 = max2;
+    return { min2, max2 };
+  };
+
   // 2. Cabeceras de parámetros por capa activa (`OutputCutBankInfo` completo RDC8445S hwType 0x13, 1 tubo)
   for (const layer of bankLayersToEmit) {
     const lIdx = layer.cutIndex & 0x7f;
@@ -523,6 +543,10 @@ export function compileWorkbenchToRuidaRd(
     // C6 31/32 <layer> <power 2B>: Tube 1 Min/Max Power
     emit([0xc6, 0x31, lIdx, ...encodeRuidaPowerPercent(minP)]);
     emit([0xc6, 0x32, lIdx, ...encodeRuidaPowerPercent(maxP)]);
+    // C6 41/42 <layer> <power 2B>: Potencia Mín/Máx 2 (tubo 2) = igual que la 1, en grabado y corte
+    const p2 = resolveRuidaPower2(layer, maxP, minP);
+    emit([0xc6, 0x41, lIdx, ...encodeRuidaPowerPercent(p2.min2)]);
+    emit([0xc6, 0x42, lIdx, ...encodeRuidaPowerPercent(p2.max2)]);
     // CA 06 <layer> 00 <4B color>: Color e índice de capa visible en la pantalla Ruida
     emit([0xca, 0x06, lIdx, 0x00, ...encodeRuidaLayerColor4Bytes(layer.hexColor)]);
     // CA 41 <layer> <mode>: 0=Cut/Line, 1=Unidir Scan, 2=Bidir Scan
@@ -598,6 +622,10 @@ export function compileWorkbenchToRuidaRd(
     // C6 01/02: Tube 1 Active Min/Max power
     emit([0xc6, 0x01, ...encodeRuidaPowerPercent(minP)]);
     emit([0xc6, 0x02, ...encodeRuidaPowerPercent(maxP)]);
+    // C6 21/22: Potencia Mín/Máx 2 activas (tubo 2) = igual que la 1
+    const p2 = resolveRuidaPower2(layer, maxP, minP);
+    emit([0xc6, 0x21, ...encodeRuidaPowerPercent(p2.min2)]);
+    emit([0xc6, 0x22, ...encodeRuidaPowerPercent(p2.max2)]);
     // C6 12/13: Laser-On / Laser-Off Delay = 0 (evita retardos residuales entre Scan y Cut)
     emit([0xc6, 0x12, ...zero5]);
     emit([0xc6, 0x13, ...zero5]);
@@ -664,8 +692,13 @@ export function compileWorkbenchToRuidaRd(
   const emitScanRowRuns = (
     runsMm: Array<[number, number]>,
     yMm: number,
-    forward: boolean
+    forward: boolean,
+    reverseOffsetMm = 0
   ) => {
+    if (!forward && Math.abs(reverseOffsetMm) > 0.0005) {
+      // Compensación bidireccional: las líneas de retorno se corren en X para alinear bordes
+      runsMm = runsMm.map(([a, b]) => [a + reverseOffsetMm, b + reverseOffsetMm] as [number, number]);
+    }
     if (forward) {
       for (let r = 0; r < runsMm.length; r++) {
         const [x0, x1] = runsMm[r];
@@ -829,7 +862,7 @@ export function compileWorkbenchToRuidaRd(
               }
             }
             const forward = !bidir || rowIdx % 2 === 0;
-            emitScanRowRuns(merged, row.yMm, forward);
+            emitScanRowRuns(merged, row.yMm, forward, layer.scanOffsetMm ?? 0);
           }
 
           for (const rect of fallbackRects) {
@@ -888,7 +921,7 @@ export function compileWorkbenchToRuidaRd(
                         ] as [number, number]
                     );
                     const forward = !bidir || row % 2 === 0;
-                    emitScanRowRuns(absRuns, y, forward);
+                    emitScanRowRuns(absRuns, y, forward, layer.scanOffsetMm ?? 0);
                   }
                 } else {
                   emitMoveAbs(minX, minY);
@@ -909,31 +942,16 @@ export function compileWorkbenchToRuidaRd(
       jobY: number,
       overcutMm: number
     ) => {
-      if (points.length < 2) return;
-      const p0 = points[0];
-      emitMoveAbs(roundMm(jobX + p0.x), roundMm(jobY + p0.y));
-      for (let i = 1; i < points.length; i++) {
-        const pt = points[i];
-        emitCutAbs(roundMm(jobX + pt.x), roundMm(jobY + pt.y));
-      }
-      emitCutAbs(roundMm(jobX + p0.x), roundMm(jobY + p0.y));
-      if (overcutMm > 0.02 && points.length >= 2) {
-        const p1 = points[1];
-        const dx = p1.x - p0.x;
-        const dy = p1.y - p0.y;
-        const segLen = Math.hypot(dx, dy);
-        if (segLen > 0.05) {
-          const step = Math.min(overcutMm, segLen * 0.5);
-          emitCutAbs(
-            roundMm(jobX + p0.x + (dx / segLen) * step),
-            roundMm(jobY + p0.y + (dy / segLen) * step)
-          );
-        }
+      const path = planClosedCutPath(points, overcutMm);
+      if (path.length < 2) return;
+      emitMoveAbs(roundMm(jobX + path[0].x), roundMm(jobY + path[0].y));
+      for (let i = 1; i < path.length; i++) {
+        emitCutAbs(roundMm(jobX + path[i].x), roundMm(jobY + path[i].y));
       }
     };
 
     if (layer.role === 'HOLES') {
-      const overcut = Math.max(0, layer.overcutMm ?? 0);
+      const overcut = resolveOvercutMm('HOLES', layer.overcutMm);
       for (const job of jobsScope) {
         const orderedInstances = sortInstancesInTravelOrder(job.instances, travelOrder);
         for (const inst of orderedInstances) {
@@ -947,9 +965,25 @@ export function compileWorkbenchToRuidaRd(
         }
       }
     } else if (layer.role === 'CUT') {
-      const overcut = Math.max(0, layer.overcutMm ?? 0);
+      const overcut = resolveOvercutMm('CUT', layer.overcutMm);
       for (const job of jobsScope) {
         const orderedInstances = sortInstancesInTravelOrder(job.instances, travelOrder);
+        const sharedSegments = tryResolveSharedCutSegmentsForInstances(
+          orderedInstances,
+          job.gapXMm,
+          job.gapYMm,
+          job.labelDesign.kerfCompensationMm
+        );
+        if (sharedSegments && sharedSegments.length > 0) {
+          ensurePreamble();
+          for (let pass = 0; pass < passes; pass++) {
+            for (const [pA, pB] of sharedSegments) {
+              emitMoveAbs(roundMm(job.xMm + pA.x), roundMm(job.yMm + pA.y));
+              emitCutAbs(roundMm(job.xMm + pB.x), roundMm(job.yMm + pB.y));
+            }
+          }
+          continue;
+        }
         for (const inst of orderedInstances) {
           const contour = inst.cutContour;
           if (!contour || contour.points.length < 2) continue;

@@ -5,6 +5,7 @@
  */
 
 import { rasterImageTransform, roundMm } from '../geometry/geometryEngine';
+import { tryResolveSharedCutSegmentsForInstances } from '../geometry/sharedCuts';
 import { LIGHTBURN_LAYERS, Point2D } from '../types';
 import {
   sortInstancesInTravelOrder,
@@ -171,6 +172,29 @@ export function exportWorkbenchToLbrn2(
     const jobShapesXml: string[] = [];
     const orderedInstances = sortInstancesInTravelOrder(job.instances, travelOrder);
 
+    const sharedCutSegments = tryResolveSharedCutSegmentsForInstances(
+      orderedInstances,
+      job.gapXMm,
+      job.gapYMm,
+      job.labelDesign.kerfCompensationMm
+    );
+
+    if (sharedCutSegments && sharedCutSegments.length > 0) {
+      for (const seg of sharedCutSegments) {
+        const xmlShape = buildLightBurnPathShapeXml(
+          seg,
+          false,
+          cutLayer.cutIndex,
+          job.xMm,
+          job.yMm
+        );
+        if (xmlShape) {
+          jobShapesXml.push(xmlShape);
+          shapeCount++;
+        }
+      }
+    }
+
     for (const inst of orderedInstances) {
       // 1. Elementos de Grabado (Capa C00)
       for (const eng of inst.engraveItems) {
@@ -223,7 +247,7 @@ export function exportWorkbenchToLbrn2(
       }
 
       // 3. Contorno de Corte Exterior (Capa C02)
-      if (inst.cutContour && inst.cutContour.points.length > 0) {
+      if (!sharedCutSegments && inst.cutContour && inst.cutContour.points.length > 0) {
         const xmlShape = buildLightBurnPathShapeXml(
           inst.cutContour.points,
           true,
@@ -334,6 +358,23 @@ export function exportWorkbenchToSvg(
     holeNodes.push(`    <g id="${xmlEscape(job.id)}_holes" transform="translate(${job.xMm}, ${job.yMm})">`);
     cutNodes.push(`    <g id="${xmlEscape(job.id)}_cut" transform="translate(${job.xMm}, ${job.yMm})">`);
 
+    const sharedCutSegments = includeCut
+      ? tryResolveSharedCutSegmentsForInstances(
+          job.instances,
+          job.gapXMm,
+          job.gapYMm,
+          job.labelDesign.kerfCompensationMm
+        )
+      : null;
+
+    if (sharedCutSegments && sharedCutSegments.length > 0) {
+      for (const [pA, pB] of sharedCutSegments) {
+        cutNodes.push(
+          `      <path d="M ${roundMm(pA.x, 4)} ${roundMm(pA.y, 4)} L ${roundMm(pB.x, 4)} ${roundMm(pB.y, 4)}" fill="none" stroke="${LIGHTBURN_LAYERS.CUT.hexColor}" stroke-width="0.1" />`
+        );
+      }
+    }
+
     for (const inst of job.instances) {
       if (includeEngrave) {
         for (const eng of inst.engraveItems) {
@@ -366,7 +407,7 @@ export function exportWorkbenchToSvg(
         }
       }
 
-      if (includeCut && inst.cutContour && inst.cutContour.points.length >= 2 && inst.cutContour.svgPathD) {
+      if (includeCut && !sharedCutSegments && inst.cutContour && inst.cutContour.points.length >= 2 && inst.cutContour.svgPathD) {
         cutNodes.push(
           `      <path d="${inst.cutContour.svgPathD}" fill="none" stroke="${LIGHTBURN_LAYERS.CUT.hexColor}" stroke-width="0.1" />`
         );

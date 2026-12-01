@@ -36,10 +36,39 @@ it('rejects rounded shapes and kerf compensation in shared mode',()=>{
  expect(()=>exportProductionDxf(d,n)).toThrow();
 });
 
-import {compatibleCutConfig} from '../geometry/sharedCuts';
+import {
+  compatibleCutConfig,
+  getRecommendedSpacingForDesign,
+  isAxisAlignedRectangleContour,
+  isCircularOrOvalContour,
+} from '../geometry/sharedCuts';
 it.each(['circle','oval','rounded_rect'] as const)('restores individual cutting after switching to %s',shape=>{
  const d=createBlankLabelDesign(30,30);d.shape=shape;d.cornerRadiusMm=2;
  const c=compatibleCutConfig(d,{...DEFAULT_NESTING_CONFIG,sharedCutLines:true,gapXMm:0,gapYMm:0});
  expect(c.sharedCutLines).toBe(false);expect(c.gapXMm).toBe(0.1);expect(c.gapYMm).toBe(0.1);
  expect(compatibleCutConfig(d,c)).toBe(c);
+});
+
+it('detects rectangular (0mm) and circular (1mm) geometry reliably', () => {
+  const rectPts = [
+    { x: 0, y: 0 }, { x: 10, y: 0 }, { x: 20, y: 0 },
+    { x: 20, y: 10 }, { x: 0, y: 10 }, { x: 0, y: 0 },
+  ];
+  expect(isAxisAlignedRectangleContour(rectPts)).toBe(true);
+  expect(isCircularOrOvalContour(rectPts)).toBe(false);
+
+  const circlePts = Array.from({ length: 32 }, (_, i) => {
+    const a = (2 * Math.PI * i) / 32;
+    return { x: 15 + 15 * Math.cos(a), y: 15 + 15 * Math.sin(a) };
+  });
+  expect(isCircularOrOvalContour(circlePts)).toBe(true);
+  expect(isAxisAlignedRectangleContour(circlePts)).toBe(false);
+
+  const customRectDesign = { ...createBlankLabelDesign(20, 10, 'custom_polygon'), elements: [] };
+  expect(getRecommendedSpacingForDesign(customRectDesign, rectPts)).toMatchObject({
+    shapeCategory: 'rectangular', gapXMm: 0, gapYMm: 0,
+  });
+  expect(getRecommendedSpacingForDesign({ ...createBlankLabelDesign(30, 30, 'custom_polygon'), elements: [] }, circlePts)).toMatchObject({
+    shapeCategory: 'circular', gapXMm: 1, gapYMm: 1,
+  });
 });

@@ -8,6 +8,7 @@
  */
 
 import { roundMm } from '../geometry/geometryEngine';
+import { tryResolveSharedCutSegmentsForInstances } from '../geometry/sharedCuts';
 import { LIGHTBURN_LAYERS, Point2D } from '../types';
 import {
   buildRasterMaskCacheKey,
@@ -48,7 +49,7 @@ interface CollectedLayerVectorPaths {
   safeProjectName: string;
   engraveGroups: Array<{ polylines: Array<{ points: Point2D[]; closed: boolean }> }>;
   holePolylines: Point2D[][];
-  cutPolylines: Point2D[][];
+  cutPolylines: Array<{ points: Point2D[]; closed: boolean }>;
 }
 
 function sanitizeExportBaseName(projectName: string): string {
@@ -222,9 +223,30 @@ function collectWorkbenchVectorPaths(
 
   const engraveGroups: CollectedLayerVectorPaths['engraveGroups'] = [];
   const holePolylines: Point2D[][] = [];
-  const cutPolylines: Point2D[][] = [];
+  const cutPolylines: Array<{ points: Point2D[]; closed: boolean }> = [];
 
   for (const job of visibleJobs) {
+    const sharedCutSegments = includeCut
+      ? tryResolveSharedCutSegmentsForInstances(
+          job.instances,
+          job.gapXMm,
+          job.gapYMm,
+          job.labelDesign.kerfCompensationMm
+        )
+      : null;
+
+    if (sharedCutSegments && sharedCutSegments.length > 0) {
+      for (const [pA, pB] of sharedCutSegments) {
+        cutPolylines.push({
+          closed: false,
+          points: [
+            { x: roundMm(job.xMm + pA.x, 4), y: roundMm(job.yMm + pA.y, 4) },
+            { x: roundMm(job.xMm + pB.x, 4), y: roundMm(job.yMm + pB.y, 4) },
+          ],
+        });
+      }
+    }
+
     for (const inst of job.instances) {
       if (includeEngrave) {
         for (const eng of inst.engraveItems) {
@@ -305,13 +327,14 @@ function collectWorkbenchVectorPaths(
         }
       }
 
-      if (includeCut && inst.cutContour && inst.cutContour.points.length >= 2) {
-        cutPolylines.push(
-          inst.cutContour.points.map((pt) => ({
+      if (includeCut && !sharedCutSegments && inst.cutContour && inst.cutContour.points.length >= 2) {
+        cutPolylines.push({
+          closed: true,
+          points: inst.cutContour.points.map((pt) => ({
             x: roundMm(job.xMm + pt.x, 4),
             y: roundMm(job.yMm + pt.y, 4),
-          }))
-        );
+          })),
+        });
       }
     }
   }
@@ -462,8 +485,8 @@ export function exportWorkbenchToDxf(
   }
 
   let cutContourCount = 0;
-  for (const pts of data.cutPolylines) {
-    if (emitPolyline(LIGHTBURN_LAYERS.CUT.name, LIGHTBURN_LAYERS.CUT.dxfColorIndex, pts, true)) {
+  for (const pl of data.cutPolylines) {
+    if (emitPolyline(LIGHTBURN_LAYERS.CUT.name, LIGHTBURN_LAYERS.CUT.dxfColorIndex, pl.points, pl.closed)) {
       cutContourCount++;
     }
   }
@@ -578,14 +601,14 @@ export function exportWorkbenchToAi(
   lines.push(`%LayerName: ${LIGHTBURN_LAYERS.CUT.name}`);
   lines.push('1.0000 0.0000 0.0000 XA');
   lines.push(`${fmtNum4(0.1 * MM_TO_PT)} w`);
-  for (const pts of data.cutPolylines) {
-    if (pts.length < 3) continue;
+  for (const pl of data.cutPolylines) {
+    if (pl.points.length < 2) continue;
     lines.push('n');
-    lines.push(`${toAiX(pts[0].x)} ${toAiY(pts[0].y)} m`);
-    for (let i = 1; i < pts.length; i++) {
-      lines.push(`${toAiX(pts[i].x)} ${toAiY(pts[i].y)} l`);
+    lines.push(`${toAiX(pl.points[0].x)} ${toAiY(pl.points[0].y)} m`);
+    for (let i = 1; i < pl.points.length; i++) {
+      lines.push(`${toAiX(pl.points[i].x)} ${toAiY(pl.points[i].y)} l`);
     }
-    lines.push('h S');
+    lines.push(pl.closed ? 'h S' : 'S');
     cutContourCount++;
   }
   lines.push('%AI5_EndLayer');

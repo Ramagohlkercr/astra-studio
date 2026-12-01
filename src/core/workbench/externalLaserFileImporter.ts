@@ -1,3 +1,4 @@
+import { getImportedPieceGroups } from './importedQuantity';
 /**
  * Astra Studio — Importador Universal de Archivos Externos de Grabado y Corte Láser
  * Soporta apertura e importación 1:1 en milímetros reales (mm) desde:
@@ -13,6 +14,11 @@ import {
   roundMm,
   transformNormalizedPathToMillimeters,
 } from '../geometry/geometryEngine';
+import {
+  getRecommendedSpacingForDesign,
+  isAxisAlignedRectangleContour,
+  isCircularOrOvalContour,
+} from '../geometry/sharedCuts';
 import { computeNestingLayout } from '../nesting/nestingEngine';
 import {
   ClosedContour,
@@ -1644,6 +1650,9 @@ export function parseRdExternalFile(bytes: Uint8Array): ParsedExternalLaserGeome
             ? { ...layerPresets[targetRole], minPowerPercent: pwr }
             : { ...layerPresets[targetRole], maxPowerPercent: pwr };
         i += 5;
+      } else if ((sub === 0x41 || sub === 0x42) && i + 4 < raw.length) {
+        // Potencia Mín/Máx 2 (tubo 2) por capa: <layer> <2B>; se ignora, la 1 manda
+        i += 5;
       } else if (sub >= 0x10 && sub <= 0x16) {
         i += 7;
       } else {
@@ -1996,10 +2005,34 @@ function buildWorkbenchJobFromParsedPaths(params: {
     });
   });
 
+  const mainCutShiftedPts = mainCut
+    ? mainCut.points.map((pt) => ({
+        x: roundMm(pt.x + shiftX, 3),
+        y: roundMm(pt.y + shiftY, 3),
+      }))
+    : [];
+
+  // Detectar geométricamente si el contorno de corte externo importado es rectangular o circular/ovalado
+  const detectedIsRect =
+    mainCutShiftedPts.length >= 4 && isAxisAlignedRectangleContour(mainCutShiftedPts);
+  const detectedIsCircleOrOval =
+    !detectedIsRect &&
+    mainCutShiftedPts.length >= 12 &&
+    isCircularOrOvalContour(mainCutShiftedPts);
+  const detectedShape: LabelDesign['shape'] = detectedIsRect
+    ? 'rectangle'
+    : detectedIsCircleOrOval
+      ? Math.abs(totalW - totalH) <= Math.max(totalW, totalH) * 0.14
+        ? 'circle'
+        : 'oval'
+      : customPolygonNormalized
+        ? 'custom_polygon'
+        : 'rectangle';
+
   const design: LabelDesign = {
     id: `ext-design-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: cleanName,
-    shape: customPolygonNormalized ? 'custom_polygon' : 'rectangle',
+    shape: detectedShape,
     widthMm: totalW,
     heightMm: totalH,
     cornerRadiusMm: 0,
@@ -2011,9 +2044,13 @@ function buildWorkbenchJobFromParsedPaths(params: {
       edgeDistanceMm: 3,
       customHoles,
     },
-    ...(customPolygonNormalized ? { customPolygonNormalized } : {}),
+    ...(detectedShape === 'custom_polygon' && customPolygonNormalized
+      ? { customPolygonNormalized }
+      : {}),
     elements,
   };
+
+  const detectedSpacing = getRecommendedSpacingForDesign(design, mainCutShiftedPts);
 
   const importedNesting = computeNestingLayout(design, {
     requestedQuantity: 1,
@@ -2021,8 +2058,8 @@ function buildWorkbenchJobFromParsedPaths(params: {
     machineBedHeightMm: config.machineBedHeightMm,
     sheetWidthMm: Math.max(totalW + 10, config.sheetWidthMm),
     sheetHeightMm: Math.max(totalH + 10, config.sheetHeightMm),
-    gapXMm: 2,
-    gapYMm: 2,
+    gapXMm: detectedSpacing.gapXMm,
+    gapYMm: detectedSpacing.gapYMm,
     marginTopMm: 2,
     marginRightMm: 2,
     marginBottomMm: 2,
@@ -2044,12 +2081,6 @@ function buildWorkbenchJobFromParsedPaths(params: {
   });
 
   // Inyectar geometría exacta directa (agujeros no circulares + trazos múltiples + corte principal real)
-  const mainCutShiftedPts = mainCut
-    ? mainCut.points.map((pt) => ({
-        x: roundMm(pt.x + shiftX, 3),
-        y: roundMm(pt.y + shiftY, 3),
-      }))
-    : [];
   const mainCutContour: ClosedContour = mainCut
     ? {
         id: 'ext-cut-main',
@@ -2110,6 +2141,7 @@ function buildWorkbenchJobFromParsedPaths(params: {
     instances,
   };
 
+  finalJob.pieceCount = getImportedPieceGroups(finalJob).length || 1;
   return { jobs: [finalJob], warnings, widthMm: totalW, heightMm: totalH };
 }
 
@@ -2223,21 +2255,29 @@ function combinePairedEngraveAndCutJobs(
     engraveItems: allShiftedEngrave,
   };
 
+  const mergedDesign: LabelDesign = {
+    ...cutJob.labelDesign,
+    widthMm: mergedW,
+    heightMm: mergedH,
+    elements: [
+      ...engraveJob.labelDesign.elements,
+      ...cutJob.labelDesign.elements,
+    ],
+  };
+  const autoSpacing = getRecommendedSpacingForDesign(
+    mergedDesign,
+    shiftedCutInstances[0]?.cutContour?.points
+  );
+
   return {
     ...cutJob,
     name: `${cutJob.name} + Grabado`,
     widthMm: mergedW,
     heightMm: mergedH,
+    gapXMm: autoSpacing.gapXMm,
+    gapYMm: autoSpacing.gapYMm,
     preserveImportedGeometry: true,
-    labelDesign: {
-      ...cutJob.labelDesign,
-      widthMm: mergedW,
-      heightMm: mergedH,
-      elements: [
-        ...engraveJob.labelDesign.elements,
-        ...cutJob.labelDesign.elements,
-      ],
-    },
+    labelDesign: mergedDesign,
     instances: shiftedCutInstances,
   };
 }

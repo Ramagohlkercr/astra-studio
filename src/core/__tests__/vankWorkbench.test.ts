@@ -451,6 +451,14 @@ describe('Módulo Mesa de Trabajo y Plancha Vank 9060 (Estilo LightBurn / Ruida 
     expect(rdArtifact.ruidaJobName).toBe('VANK01');
     expect(rdArtifact.filenameSuggested).toBe('VANK01_Vank9060.rd');
     expect(rdArtifact.rdBytes.length).toBeGreaterThan(40);
+    // Potencia Mín/Máx 2 (tubo 2) también se envían, por capa (C6 41/42) y activas (C6 21/22)
+    const rawBytes = Array.from(rdArtifact.rawUnscrambledBytes);
+    const countPair = (b: number) =>
+      rawBytes.filter((v, i) => v === 0xc6 && rawBytes[i + 1] === b).length;
+    expect(countPair(0x41)).toBeGreaterThanOrEqual(rdArtifact.activeLayersCount);
+    expect(countPair(0x42)).toBeGreaterThanOrEqual(rdArtifact.activeLayersCount);
+    expect(countPair(0x21)).toBeGreaterThanOrEqual(1);
+    expect(countPair(0x22)).toBeGreaterThanOrEqual(1);
     // Verificar selector de modo de origen LightBurn (`D8 11` user_origin) + bandera RDC8445S (`E7 3B 41`) + pie `E5 05` y fin `D7`
     expect(rdArtifact.rawUnscrambledBytes[0]).toBe(0xd8);
     expect(rdArtifact.rawUnscrambledBytes[1]).toBe(0x11);
@@ -2191,5 +2199,114 @@ describe('Módulo Mesa de Trabajo y Plancha Vank 9060 (Estilo LightBurn / Ruida 
     expect(rollCfg.sheetWidthMm).toBe(730);
     expect(rollCfg.sheetHeightMm).toBe(600);
     expect(rollCfg.isRollMaterial).toBe(true);
+  });
+
+  it('30. Detecta forma rectangular (0 mm X/Y) y circular (1 mm X/Y) en diseño, optimización, importación DXF/SVG y exportadores', async () => {
+    const ecocuero = INITIAL_MATERIALS_CATALOG.find((m) => m.id === 'ECOCUERO_SUELA')!;
+    const cfg = {
+      ...createDefaultWorkbenchConfig(730, 600, ecocuero),
+      layers: createDefaultWorkbenchConfig(730, 600, ecocuero).layers.map((l) =>
+        l.role === 'ENGRAVE'
+          ? { ...l, speedMmPerSec: 600, maxPowerPercent: 30, minPowerPercent: 30 }
+          : { ...l, speedMmPerSec: 100, maxPowerPercent: 100, minPowerPercent: 100 }
+      ),
+    };
+
+    // 1. Etiqueta rectangular → buildOptimalSaving y applyExtremeMaterialSaving dejan Gap X/Y en 0 mm
+    const rectDesign = {
+      ...sampleOrder.labelDesign,
+      shape: 'rectangle' as const,
+      cornerRadiusMm: 0,
+      kerfCompensationMm: 0,
+    };
+    const ecoNestingCfg = {
+      ...sampleOrder.nestingConfig,
+      sheetWidthMm: 730,
+      sheetHeightMm: 600,
+      requestedQuantity: 20,
+    };
+    const rectOptCfg = buildOptimalSavingNestingConfig(rectDesign, ecoNestingCfg, false);
+    expect(rectOptCfg.gapXMm).toBe(0);
+    expect(rectOptCfg.gapYMm).toBe(0);
+
+    const rectJob = createWorkbenchJobFromOrder({
+      design: rectDesign,
+      nesting: computeNestingLayout(rectDesign, rectOptCfg),
+      mode: 'active_batch',
+      customQuantity: 20,
+      projectName: 'Rect 0mm',
+      clientName: 'Taller',
+      orderId: 'ord-rect0',
+      existingJobs: [],
+      config: cfg,
+    });
+    expect(rectJob.gapXMm).toBe(0);
+    expect(rectJob.gapYMm).toBe(0);
+
+    // Con 0 mm en grilla rectangular 4x5 (o similar), DXF/SVG/LBRN2 deduplican líneas compartidas (no duplican bordes)
+    const rectDxf = exportWorkbenchToDxf([rectJob], cfg, undefined, 'Rect_0mm');
+    // Un bloque rectángulo de 20 piezas en grilla tiene significativamente menos entidades que 20 rectángulos cerrados sueltos:
+    // además las piezas quedan tocándose sin huecos (width == cols * pieceW)
+    expect(rectJob.widthMm).toBeCloseTo(rectJob.columns * 20, 2);
+    expect(rectDxf.cutContourCount).toBeGreaterThan(0);
+
+    // 2. Etiqueta circular → separación automática de 1 mm X / 1 mm Y
+    const circDesign = {
+      ...sampleOrder.labelDesign,
+      shape: 'circle' as const,
+      widthMm: 25,
+      heightMm: 25,
+      cornerRadiusMm: 0,
+    };
+    const circOptCfg = buildOptimalSavingNestingConfig(circDesign, sampleOrder.nestingConfig, false);
+    expect(circOptCfg.gapXMm).toBe(1);
+    expect(circOptCfg.gapYMm).toBe(1);
+
+    const circJob = createWorkbenchJobFromOrder({
+      design: circDesign,
+      nesting: computeNestingLayout(circDesign, { ...sampleOrder.nestingConfig, gapXMm: 0.1, gapYMm: 0.1 }),
+      mode: 'active_batch',
+      customQuantity: 12,
+      projectName: 'Circulo 1mm',
+      clientName: 'Taller',
+      orderId: 'ord-circ1',
+      existingJobs: [],
+      config: cfg,
+    });
+    const { jobs: optMixedJobs } = applyExtremeMaterialSavingToWorkbench(
+      [rectJob, circJob],
+      cfg
+    );
+    expect(optMixedJobs[0].gapXMm).toBe(0);
+    expect(optMixedJobs[0].gapYMm).toBe(0);
+    expect(optMixedJobs[1].gapXMm).toBe(1);
+    expect(optMixedJobs[1].gapYMm).toBe(1);
+
+    // 3. Importación externa SVG rectangular (0 mm) y DXF circular (1 mm)
+    const svgRectBytes = new TextEncoder().encode(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20mm" viewBox="0 0 40 20"><rect x="0" y="0" width="40" height="20" fill="none" stroke="#ff0000" stroke-width="0.1"/></svg>'
+    );
+    const extRect = await importExternalLaserFile({
+      fileName: 'etiqueta_rect.svg',
+      bytes: svgRectBytes,
+      config: cfg,
+    });
+    expect(extRect.jobs[0].labelDesign.shape).toBe('rectangle');
+    expect(extRect.jobs[0].gapXMm).toBe(0);
+    expect(extRect.jobs[0].gapYMm).toBe(0);
+
+    const dxfCircle = [
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'CIRCLE', '8', 'C02', '62', '1', '10', '15', '20', '15', '40', '15',
+      '0', 'ENDSEC', '0', 'EOF',
+    ].join('\n');
+    const extCircle = await importExternalLaserFile({
+      fileName: 'medalla_circ.dxf',
+      bytes: new TextEncoder().encode(dxfCircle),
+      config: cfg,
+    });
+    expect(extCircle.jobs[0].labelDesign.shape).toBe('circle');
+    expect(extCircle.jobs[0].gapXMm).toBe(1);
+    expect(extCircle.jobs[0].gapYMm).toBe(1);
   });
 });

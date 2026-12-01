@@ -1,4 +1,10 @@
-import {compatibleCutConfig, supportsSharedCuts} from './core/geometry/sharedCuts';
+import { DEFAULT_ENGRAVING, initializeEngravingDefaults } from './core/image/engravingQuality';
+import { EngravingQualityControl } from './components/EngravingQualityControl';
+import {
+  compatibleCutConfig,
+  getRecommendedSpacingForDesign,
+  supportsSharedCuts,
+} from './core/geometry/sharedCuts';
 import {rotateArtworkExactly} from './core/geometry/preciseRotation';
 import {arrangeFoldedLabel, unfoldLabel, placeFoldedFaces, scaleFoldedFaces, syncFoldedFaces, FoldOptions, FoldPlacement} from './core/geometry/foldedLabel';
 import {LIGHTBURN_PROFILES, LightburnProfile, lightburnGuide} from './core/exporters/lightburnGuide';
@@ -61,6 +67,7 @@ import {
   evaluateBalancedLayoutPresets,
   syncLayersWithMaterialProfile,
   updateWorkbenchSheetDimensions,
+  validateWorkbenchState,
 } from './core/workbench/workbenchEngine';
 import {
   detectExternalLaserFormat,
@@ -241,7 +248,7 @@ export function App() {
   const [clientName, setClientName] = useState<string>(initialOrder.clientName);
   const [orderNotes, setOrderNotes] = useState<string>(initialOrder.notes);
 
-  const [materials, setMaterials] = useState<MaterialProfile[]>(() => initialOrder.materialProfileSnapshot ? [...INITIAL_MATERIALS_CATALOG.filter(m => m.id !== initialOrder.materialId), initialOrder.materialProfileSnapshot] : INITIAL_MATERIALS_CATALOG);
+  const [materials, setMaterials] = useState<MaterialProfile[]>(() => initialOrder.materialProfileSnapshot ? [...INITIAL_MATERIALS_CATALOG.filter(m => m.id !== initialOrder.materialId), initializeEngravingDefaults(initialOrder.materialProfileSnapshot)] : INITIAL_MATERIALS_CATALOG);
   const [selectedMaterialId, setSelectedMaterialId] = useState<string>(
     initialOrder.materialId
   );
@@ -252,9 +259,11 @@ export function App() {
       initialOrder.materialId === 'ECOCUERO_SUELA' ||
       isEcocueroMaterial(initialOrder.materialProfileSnapshot);
     const shouldNormalizeTo73cm =
-      isInitialEco && initialOrder.nestingConfig.sheetWidthMm === 900;
+      isInitialEco && initialOrder.nestingConfig.quantityMode !== 'fill_remnant' && initialOrder.nestingConfig.sheetWidthMm === 900;
     return compatibleCutConfig(initialOrder.labelDesign, {
       ...initialOrder.nestingConfig,
+      quantityMode: 'requested',
+      fillEntireSheetCapacity: false,
       sheetWidthMm: shouldNormalizeTo73cm
         ? ECOCUERO_ROLL_WIDTH_MM
         : initialOrder.nestingConfig.sheetWidthMm,
@@ -285,19 +294,29 @@ export function App() {
     'all' | 'layers' | 'jobs' | 'laser'
   >('all');
   const [workbenchConfig, setWorkbenchConfig] = useState<WorkbenchConfig>(() => {
-    const mat = initialOrder.materialProfileSnapshot ?? INITIAL_MATERIALS_CATALOG[0];
+    const mat = initializeEngravingDefaults(initialOrder.materialProfileSnapshot ?? INITIAL_MATERIALS_CATALOG[0]);
     const isEco = isEcocueroMaterial(mat);
     const initW =
-      isEco && initialOrder.nestingConfig.sheetWidthMm === 900
+      isEco && initialOrder.nestingConfig.quantityMode !== 'fill_remnant' && initialOrder.nestingConfig.sheetWidthMm === 900
         ? ECOCUERO_ROLL_WIDTH_MM
         : initialOrder.nestingConfig.sheetWidthMm;
     const initH =
-      isEco && initialOrder.nestingConfig.sheetWidthMm === 900
+      isEco && initialOrder.nestingConfig.quantityMode !== 'fill_remnant' && initialOrder.nestingConfig.sheetWidthMm === 900
         ? ECOCUERO_BED_PASS_HEIGHT_MM
         : initialOrder.nestingConfig.sheetHeightMm;
     return createDefaultWorkbenchConfig(initW, initH, mat);
   });
   const [workbenchJobs, setWorkbenchJobs] = useState<WorkbenchJobItem[]>([]);
+  // "Mantener orientación" de la mesa → el acomodo de retazo/plancha tampoco gira las etiquetas
+  const lastAutoRotateRef = useRef(workbenchConfig.autoRotateForMinRoll);
+  useEffect(() => {
+    if (lastAutoRotateRef.current === workbenchConfig.autoRotateForMinRoll) return;
+    lastAutoRotateRef.current = workbenchConfig.autoRotateForMinRoll;
+    setNestingConfig((prev) => ({
+      ...prev,
+      rotationMode: workbenchConfig.autoRotateForMinRoll ? 'auto_optimize' : '0',
+    }));
+  }, [workbenchConfig.autoRotateForMinRoll]);
   const ordersDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (isOrdersModalOpen) ordersDialog.current?.showModal?.();
@@ -373,8 +392,12 @@ export function App() {
   }, [materials, selectedMaterialId]);
 
   const nestingResult = useMemo(() => {
-    return computeNestingLayout(labelDesign, nestingConfig);
+    return computeNestingLayout(labelDesign, { ...nestingConfig, quantityMode: 'requested', fillEntireSheetCapacity: false });
   }, [labelDesign, nestingConfig]);
+
+  const displayedQuantity = nestingConfig.requestedQuantity;
+  const [quantityDraft, setQuantityDraft] = useState(String(displayedQuantity));
+  useEffect(() => setQuantityDraft(String(displayedQuantity)), [displayedQuantity, nestingConfig.quantityMode]);
 
   const validationReport = useMemo(() => {
     return validateLabelAndBatchGeometry(labelDesign, nestingResult, activeBatchIndex);
@@ -395,7 +418,7 @@ export function App() {
 
   const balancedPresets = useMemo(() => {
     const isEco = isEcocueroMaterial(activeMaterial);
-    const baseCfg = isEco && nestingConfig.sheetWidthMm === 900
+    const baseCfg = isEco && nestingConfig.quantityMode !== 'fill_remnant' && nestingConfig.sheetWidthMm === 900
       ? {
           ...nestingConfig,
           sheetWidthMm: ECOCUERO_ROLL_WIDTH_MM,
@@ -416,6 +439,7 @@ export function App() {
     const isEco = isEcocueroMaterial(activeMaterial);
     const baseCfg =
       isEco &&
+      nestingConfig.quantityMode !== 'fill_remnant' &&
       nestingConfig.sheetWidthMm === 900 &&
       nestingConfig.sheetHeightMm === 600
         ? {
@@ -988,18 +1012,36 @@ export function App() {
     const updated: LabelDesign = {
       ...labelDesign,
       shape,
-      ...(shape === 'circle' ? { widthMm: Math.min(labelDesign.widthMm, labelDesign.heightMm), heightMm: Math.min(labelDesign.widthMm, labelDesign.heightMm) } : {}),
+      ...(shape === 'circle'
+        ? {
+            widthMm: Math.min(labelDesign.widthMm, labelDesign.heightMm),
+            heightMm: Math.min(labelDesign.widthMm, labelDesign.heightMm),
+          }
+        : {}),
+      ...(shape === 'rectangle' || shape === 'square'
+        ? { cornerRadiusMm: 0 }
+        : {}),
     };
     const centeredElements = centerAllElementsGeometrically(
       labelDesign.elements,
       updated,
       'label_center'
     );
-    pushStateWithHistory({
-      ...updated,
-      elements: centeredElements,
-    });
-    notify(`Forma cambiada a ${shape}.`);
+    const rec = getRecommendedSpacingForDesign(updated);
+    const nextNesting: NestingConfig = {
+      ...nestingConfig,
+      gapXMm: rec.gapXMm,
+      gapYMm: rec.gapYMm,
+      ...(rec.shapeCategory === 'circular' ? { sharedCutLines: false } : {}),
+    };
+    pushStateWithHistory(
+      {
+        ...updated,
+        elements: centeredElements,
+      },
+      nextNesting
+    );
+    notify(`Forma cambiada a ${shape} (${rec.label}).`);
   };
 
   // ==========================================
@@ -1302,9 +1344,11 @@ export function App() {
 
   const handleSetRequestedQuantity = (qty: number) => {
     const safeQty = Math.max(1, Math.min(10000, Math.round(Number.isFinite(qty) ? qty : 1)));
+    setQuantityDraft(String(safeQty));
     pushStateWithHistory(labelDesign, {
       ...nestingConfig,
       requestedQuantity: safeQty,
+      quantityMode: 'requested',
     });
     notify(`Cantidad de producción actualizada: ${safeQty} etiquetas.`);
   };
@@ -1320,6 +1364,7 @@ export function App() {
       ...nestingConfig,
       sheetWidthMm: safeW,
       sheetHeightMm: safeH,
+      quantityMode: 'requested',
     });
     const isEco = isEcocueroMaterial(activeMaterial);
     const { config: syncedCfg, jobs: syncedJobs } = updateWorkbenchSheetDimensions(
@@ -1432,6 +1477,7 @@ export function App() {
   };
 
   const openProject = (ord: OrderProject) => {
+    ord = { ...ord, nestingConfig: { ...ord.nestingConfig, quantityMode: 'requested', fillEntireSheetCapacity: false }, materialProfileSnapshot: initializeEngravingDefaults(ord.materialProfileSnapshot) };
     setLogoFolderName('');
     setActiveOrderId(ord.id); setProjectName(ord.projectName); setClientName(ord.clientName);
     setOrderNotes(ord.notes); setSelectedMaterialId(ord.materialId);
@@ -1512,7 +1558,7 @@ export function App() {
           speedMmPerSec: 600,
           maxPowerPercent: 30,
           minPowerPercent: 30,
-          lineIntervalMm: 0.073,
+          lineIntervalMm: 0.05,
           passes: 1,
           airAssist: true,
           operatorValidated: true,
@@ -1549,24 +1595,16 @@ export function App() {
     mode: 'active_batch' | 'single_piece' | 'open_only' = 'active_batch',
     initialView: 'all' | 'layers' | 'jobs' | 'laser' = 'all'
   ) => {
+    if (mode !== 'open_only' && nestingResult.errors.length > 0) {
+      notify(nestingResult.errors.join(' '));
+      return;
+    }
     setWorkbenchInitialView(initialView);
     const isEco = isEcocueroMaterial(activeMaterial);
     const preserveWorkbenchSize =
       mode === 'open_only' && workbenchJobs.length > 0;
-    const isDefaultFullBedEco =
-      isEco &&
-      nestingConfig.sheetWidthMm === 900 &&
-      nestingConfig.sheetHeightMm === 600;
-    const targetSheetW = preserveWorkbenchSize
-      ? workbenchConfig.sheetWidthMm
-      : isDefaultFullBedEco
-        ? ECOCUERO_ROLL_WIDTH_MM
-        : nestingConfig.sheetWidthMm;
-    const targetSheetH = preserveWorkbenchSize
-      ? workbenchConfig.sheetHeightMm
-      : isDefaultFullBedEco
-        ? ECOCUERO_BED_PASS_HEIGHT_MM
-        : nestingConfig.sheetHeightMm;
+    const targetSheetW = preserveWorkbenchSize ? workbenchConfig.sheetWidthMm : nestingConfig.sheetWidthMm;
+    const targetSheetH = preserveWorkbenchSize ? workbenchConfig.sheetHeightMm : nestingConfig.sheetHeightMm;
 
     const updatedCfg: WorkbenchConfig = {
       ...workbenchConfig,
@@ -1576,8 +1614,9 @@ export function App() {
           : workbenchConfig.ruidaIpAddress,
       sheetWidthMm: targetSheetW,
       sheetHeightMm: targetSheetH,
-      sheetSafetyMarginMm:
-        workbenchConfig.savingPreset === 'extreme_zero_waste' ? 2 : workbenchConfig.sheetSafetyMarginMm,
+      sheetSafetyMarginMm: nestingConfig.quantityMode === 'fill_remnant'
+        ? Math.min(nestingConfig.marginLeftMm, nestingConfig.marginRightMm, nestingConfig.marginTopMm, nestingConfig.marginBottomMm)
+        : workbenchConfig.savingPreset === 'extreme_zero_waste' ? 2 : workbenchConfig.sheetSafetyMarginMm,
       isRollMaterial:
         isEco &&
         targetSheetW === ECOCUERO_ROLL_WIDTH_MM &&
@@ -1588,8 +1627,8 @@ export function App() {
     setWorkbenchConfig(updatedCfg);
 
     if (mode !== 'open_only' || workbenchJobs.length === 0) {
-      const useZeroWaste =
-        updatedCfg.packingMode === 'continuous_zero_waste' || updatedCfg.isRollMaterial;
+      const preserveRemnant = mode !== 'single_piece';
+      const useZeroWaste = false;
       const nextJob = createWorkbenchJobFromOrder({
         design: labelDesign,
         nesting: nestingResult,
@@ -1606,16 +1645,16 @@ export function App() {
         existingJobs: mode === 'open_only' ? [] : workbenchJobs,
         config: updatedCfg,
       });
-      setWorkbenchJobs((prev) => {
-        const list =
-          mode === 'open_only' && prev.length === 0 ? [nextJob] : [...prev, nextJob];
-        return autoArrangeWorkbenchJobs(
-          list,
-          updatedCfg,
-          updatedCfg.savingPreset === 'extreme_zero_waste' ? 1.5 : 2,
-          useZeroWaste
-        );
-      });
+      const list = mode === 'open_only' && workbenchJobs.length === 0 ? [nextJob] : [...workbenchJobs, nextJob];
+      const nextJobs = preserveRemnant ? list : autoArrangeWorkbenchJobs(
+        list, updatedCfg, updatedCfg.savingPreset === 'extreme_zero_waste' ? 1.5 : 2, useZeroWaste
+      );
+      const placement = validateWorkbenchState(nextJobs, updatedCfg);
+      if (!placement.isValidForExport) {
+        notify(placement.issues.filter(issue => issue.severity === 'error').map(issue => issue.message).join(' '));
+        return;
+      }
+      setWorkbenchJobs(nextJobs);
     }
     setIsWorkbenchOpen(true);
   };
@@ -1707,15 +1746,15 @@ export function App() {
                 <label className="col-span-3 flex items-center gap-0.5">
                   <input
                     type="number"
-                    min={0.02}
+                    min={0.025}
                     max={1.0}
-                    step={0.001}
+                    step={0.0001}
                     value={layer.lineIntervalMm}
                     onChange={(e) =>
                       handleUpdateMainLayer(layer.cutIndex, {
                         lineIntervalMm: roundMm(
-                          Math.max(0.02, Number(e.target.value) || 0.073),
-                          3
+                          Math.min(1, Math.max(0.025, Number(e.target.value) || DEFAULT_ENGRAVING.lineIntervalMm)),
+                          5
                         ),
                       })
                     }
@@ -1733,6 +1772,11 @@ export function App() {
           );
         })}
       </div>
+      {workbenchConfig.layers.filter(l => l.role === 'ENGRAVE' && l.mode !== 'line').map(layer => (
+        <EngravingQualityControl key={layer.cutIndex} intervalMm={layer.lineIntervalMm}
+          onIntervalChange={lineIntervalMm => handleUpdateMainLayer(layer.cutIndex, { lineIntervalMm })}
+          onRestoreDefaults={() => handleUpdateMainLayer(layer.cutIndex, { ...DEFAULT_ENGRAVING, imageDitherMode: 'threshold' })} />
+      ))}
     </div>
   );
 
@@ -2598,16 +2642,21 @@ export function App() {
                     </div>
                     <input
                       type="range"
-                      min="0.5"
+                      min="0"
                       max={Math.min(10, Math.min(labelDesign.widthMm, labelDesign.heightMm) / 2)}
                       step="0.5"
                       value={labelDesign.cornerRadiusMm}
-                      onChange={(e) =>
-                        pushStateWithHistory({
-                          ...labelDesign,
-                          cornerRadiusMm: Number(e.target.value),
-                        })
-                      }
+                      onChange={(e) => {
+                        const r = Number(e.target.value);
+                        const nextDesign = { ...labelDesign, cornerRadiusMm: r };
+                        const rec = getRecommendedSpacingForDesign(nextDesign);
+                        pushStateWithHistory(
+                          nextDesign,
+                          r === 0
+                            ? { ...nestingConfig, gapXMm: rec.gapXMm, gapYMm: rec.gapYMm }
+                            : undefined
+                        );
+                      }}
                       className="w-full accent-cyan-500 cursor-pointer"
                     />
                   </div>
@@ -3001,7 +3050,7 @@ export function App() {
                       const nextMatId = e.target.value;
                       const nextMat = materials.find((m) => m.id === nextMatId);
                       const isEco = isEcocueroMaterial(nextMat);
-                      const nextNesting = isEco
+                      const nextNesting = isEco && nestingConfig.quantityMode !== 'fill_remnant'
                         ? {
                             ...nestingConfig,
                             sheetWidthMm: ECOCUERO_ROLL_WIDTH_MM,
@@ -3009,7 +3058,7 @@ export function App() {
                           }
                         : nestingConfig;
                       pushStateWithHistory(labelDesign, nextNesting, nextMatId);
-                      if (isEco) {
+                      if (isEco && nestingConfig.quantityMode !== 'fill_remnant') {
                         notify('Material Ecocuero: formato ajustado a Rollo 73 cm × 5 m (730 × 600 mm en mesa Vank 9060).');
                       }
                     }}
@@ -3042,7 +3091,7 @@ export function App() {
                     <option value="10x5">10 columnas × 5 filas</option>
                     <option value="5x5">5 columnas × 5 filas</option>
                   </select>
-                  <p className="text-xs text-slate-400">«Rectángulo exacto sin huecos» busca una grilla cerrada donde todas las filas tengan la misma cantidad de etiquetas (0 lugares vacíos en la última fila) para no desperdiciar ningún rincón del recorte.</p>
+                  {nestingConfig.quantityMode !== 'fill_remnant' && <p className="text-xs text-slate-400">«Rectángulo exacto sin huecos» busca una grilla cerrada donde todas las filas tengan la misma cantidad de etiquetas (0 lugares vacíos en la última fila) para no desperdiciar ningún rincón del recorte.</p>}
                 </label>
                 <label className="block rounded border border-cyan-900 bg-slate-900 p-3 space-y-2">
                   <span className="flex items-center gap-2"><input type="checkbox" aria-label="Corte por líneas compartidas" disabled={!supportsSharedCuts(labelDesign) || labelDesign.kerfCompensationMm!==0} checked={nestingConfig.sharedCutLines ?? false} onChange={e=>pushStateWithHistory(labelDesign,{...nestingConfig,sharedCutLines:e.target.checked,gapXMm:e.target.checked?0:0.1,gapYMm:e.target.checked?0:0.1})} />Corte por líneas compartidas</span>
@@ -3059,7 +3108,7 @@ export function App() {
                         key={qty}
                         onClick={() => handleSetRequestedQuantity(qty)}
                         className={`py-1.5 rounded font-mono text-xs border font-bold transition-all ${
-                          nestingConfig.requestedQuantity === qty
+                          displayedQuantity === qty
                             ? 'bg-cyan-500 text-slate-950 border-cyan-400'
                             : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700'
                         }`}
@@ -3072,15 +3121,23 @@ export function App() {
                     <span className="text-slate-400 text-[11px]">Personalizada:</span>
                     <input
                       type="number"
-                      step="10"
+                      step="1"
                       min="1"
                       max="10000"
-                      aria-label="Cantidad personalizada" value={nestingConfig.requestedQuantity}
-                      onChange={(e) => handleSetRequestedQuantity(Number(e.target.value))}
+                      aria-label="Cantidad personalizada" value={quantityDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setQuantityDraft(raw);
+                        if (raw !== '' && Number.isFinite(Number(raw)) && Number(raw) >= 1) {
+                          handleSetRequestedQuantity(Number(raw));
+                        }
+                      }}
+                      onBlur={() => setQuantityDraft(String(displayedQuantity))}
                       className="w-24 bg-slate-950 border border-slate-700 px-2 py-1 rounded text-white font-mono text-xs focus:border-cyan-500"
                     />
                     <span className="text-slate-400 text-[11px]">unidades</span>
                   </div>
+                  <p className="mt-1 text-[11px] text-slate-400">Podés escribir otra cantidad. El retazo limita cuántas entran por tanda; tu cantidad no cambia.</p>
                 </div>
 
                 {/* Tamaño del recorte o retazo de material */}
@@ -3215,13 +3272,13 @@ export function App() {
                   <div className="flex justify-between">
                     <span className="text-slate-400">Distribución por tanda:</span>
                     <span className="font-mono text-slate-300">
-                      {activeBatch.columnsUsed} col × {activeBatch.rowsUsed} filas ({activeBatch.count} piezas)
+                      {nestingResult.mixedOrientations ? 'Orientaciones combinadas' : `${activeBatch?.columnsUsed ?? 0} col × ${activeBatch?.rowsUsed ?? 0} filas`} ({activeBatch?.count ?? 0} piezas)
                     </span>
                   </div>
                   <div className="flex justify-between">
                     <span className="text-slate-400">Aprovechamiento:</span>
                     <span className="font-mono text-emerald-400 font-bold">
-                      {activeBatch.sheetUtilizationPercent}%
+                      {activeBatch?.sheetUtilizationPercent ?? 0}%
                     </span>
                   </div>
                 </div>
@@ -3266,19 +3323,51 @@ export function App() {
                         />
                       </div>
 
+                      {(() => {
+                        const rec = getRecommendedSpacingForDesign(labelDesign);
+                        const differs =
+                          Math.abs(nestingConfig.gapXMm - rec.gapXMm) > 0.01 ||
+                          Math.abs(nestingConfig.gapYMm - rec.gapYMm) > 0.01;
+                        return (
+                          <div className="flex items-center justify-between gap-2 text-[10px] bg-slate-900/90 border border-slate-800 rounded px-2 py-1">
+                            <span className="text-slate-300">
+                              Detección: <strong className="text-cyan-300">{rec.label}</strong>
+                            </span>
+                            {differs && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  pushStateWithHistory(labelDesign, {
+                                    ...nestingConfig,
+                                    gapXMm: rec.gapXMm,
+                                    gapYMm: rec.gapYMm,
+                                    ...(rec.shapeCategory === 'circular'
+                                      ? { sharedCutLines: false }
+                                      : {}),
+                                  })
+                                }
+                                className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/50 text-amber-200 font-semibold"
+                              >
+                                Aplicar {rec.gapXMm} mm
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
+
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="text-slate-400 block mb-1">Separación X (mm):</label>
                           <input
                             type="number"
                             step="0.1"
-                            min="0.1"
+                            min="0"
                             max="20"
                             disabled={nestingConfig.sharedCutLines} aria-label="Separación horizontal (mm)" value={nestingConfig.gapXMm}
                             onChange={(e) =>
                               pushStateWithHistory(labelDesign, {
                                 ...nestingConfig,
-                                gapXMm: Number(e.target.value),
+                                gapXMm: Math.max(0, Number(e.target.value) || 0),
                               })
                             }
                             className="w-full bg-slate-900 border border-slate-700 px-2 py-1 rounded text-white font-mono text-xs"
@@ -3289,13 +3378,13 @@ export function App() {
                           <input
                             type="number"
                             step="0.1"
-                            min="0.1"
+                            min="0"
                             max="20"
                             disabled={nestingConfig.sharedCutLines} aria-label="Separación vertical (mm)" value={nestingConfig.gapYMm}
                             onChange={(e) =>
                               pushStateWithHistory(labelDesign, {
                                 ...nestingConfig,
-                                gapYMm: Number(e.target.value),
+                                gapYMm: Math.max(0, Number(e.target.value) || 0),
                               })
                             }
                             className="w-full bg-slate-900 border border-slate-700 px-2 py-1 rounded text-white font-mono text-xs"
