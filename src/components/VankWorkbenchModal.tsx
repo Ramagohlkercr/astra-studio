@@ -2656,41 +2656,30 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
       />
 
       {/* 1. CABECERA SUPERIOR LIMPIA Y PROLIJA */}
-      <header className="h-13 bg-[#11161f] border-b border-slate-800/90 px-4 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
+      <header className="h-12 bg-[#10151e] border-b border-slate-800/80 px-3.5 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-lg bg-cyan-500/10 border border-cyan-500/25 flex items-center justify-center text-cyan-400 shrink-0">
             <Cpu className="w-4 h-4" />
           </div>
-          <h2 className="text-sm font-bold text-white truncate">
-            Mesa de Trabajo — Vank 9060 CO₂
+          <h2 className="text-[13px] font-bold text-slate-100 truncate">
+            Mesa Vank 9060 CO₂
           </h2>
-          <span className="px-2 py-0.5 text-[10px] font-mono font-semibold rounded-md bg-slate-800/90 text-amber-300 border border-slate-700 shrink-0">
+          <span className="hidden xl:inline-flex px-2 py-0.5 text-[10px] font-mono font-medium rounded-md bg-slate-900/90 text-slate-300 border border-slate-800 shrink-0">
             {workbenchConfig.sheetWidthMm === 730 &&
             workbenchConfig.sheetHeightMm === 600
-              ? 'Rollo Ecocuero 73 cm × 5 m'
-              : `${isEcocueroMaterial(material) ? 'Retazo Ecocuero' : 'Plancha'} ${workbenchConfig.sheetWidthMm}×${workbenchConfig.sheetHeightMm} mm`}
+              ? 'Ecocuero 73×60 cm'
+              : `${isEcocueroMaterial(material) ? 'Retazo' : 'Plancha'} ${roundMm(workbenchConfig.sheetWidthMm / 10, 1)}×${roundMm(workbenchConfig.sheetHeightMm / 10, 1)} cm`}
           </span>
         </div>
 
-        {/* Acciones principales despejadas */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={isUploadingLogos}
-            onClick={() => externalLaserInputRef.current?.click()}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600/90 hover:bg-cyan-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
-            title="Abrir archivo externo de grabado y corte (DXF, SVG, LightBurn .lbrn2, Illustrator .ai, Ruida .rd o PNG/JPG) en medidas 1:1 mm"
-          >
-            <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-            <span>Abrir Archivo</span>
-          </button>
-
+        {/* Acciones principales jerarquizadas: entrada de logos + control máquina */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             disabled={isUploadingLogos}
             onClick={() => multiLogoInputRef.current?.click()}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
-            title="Subir varios archivos de logos (PNG, JPG o SVG) a la misma tirada"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shadow-sm"
+            title="Subir uno o varios logos (PNG, JPG o SVG) a la mesa"
           >
             <Upload className="w-3.5 h-3.5 shrink-0" />
             <span>
@@ -2702,12 +2691,25 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
             type="button"
             disabled={isUploadingLogos}
             onClick={() => void handlePasteLogoToWorkbenchButton()}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600/90 hover:bg-teal-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
-            title="Pegar logo copiado en el portapapeles (o presioná ⌘V / Ctrl+V) sin descargar archivos"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-slate-700/80 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap"
+            title="Pegar logo copiado en el portapapeles (⌘V / Ctrl+V) sin descargar archivos"
           >
-            <ClipboardPaste className="w-3.5 h-3.5 shrink-0" />
+            <ClipboardPaste className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             <span>Pegar Logo</span>
           </button>
+
+          <button
+            type="button"
+            disabled={isUploadingLogos}
+            onClick={() => externalLaserInputRef.current?.click()}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-slate-700/80 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap"
+            title="Abrir archivo externo (DXF, SVG, LightBurn .lbrn2, Illustrator .ai, Ruida .rd o PNG/JPG) 1:1 mm"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span>Abrir Archivo</span>
+          </button>
+
+          <span className="h-5 w-px bg-slate-800 mx-0.5 shrink-0" />
 
           <button
             type="button"
@@ -2743,23 +2745,23 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                 }));
               }
             }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap ${
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
               machineTimer.phase === 'running'
-                ? 'bg-emerald-600/25 border-emerald-400 text-emerald-200 animate-pulse'
+                ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-200 animate-pulse'
                 : machineTimer.phase === 'paused'
-                  ? 'bg-amber-600/25 border-amber-400 text-amber-200'
+                  ? 'bg-amber-500/20 border-amber-400/70 text-amber-200'
                   : machineTimer.phase === 'armed'
-                    ? 'bg-cyan-600/20 border-cyan-400/70 text-cyan-200'
+                    ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-200'
                     : machineTimer.phase === 'finished'
-                      ? 'bg-emerald-600 border-emerald-400 text-white shadow-lg shadow-emerald-500/30'
-                      : 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-cyan-300'
+                      ? 'bg-emerald-600 border-emerald-400 text-white'
+                      : 'bg-slate-800/80 hover:bg-slate-700 border-slate-700/80 text-slate-200'
             }`}
             title="Monitor de estado en vivo, cronómetro del pedido y alerta sonora al finalizar"
           >
             {machineTimer.phase === 'finished' ? (
               <Bell className="w-3.5 h-3.5 shrink-0" />
             ) : (
-              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             )}
             {machineLiveStatus?.reachable && machineTimer.phase === 'idle' && (
               <span
@@ -2783,10 +2785,10 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
           <button
             type="button"
             onClick={() => setShowCalibrationMatrixModal(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-semibold transition-colors whitespace-nowrap"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-slate-700/80 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap"
             title="Abrir Generador de Matriz de Prueba de Potencia × Velocidad"
           >
-            <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+            <FlaskConical className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>Matriz de Prueba</span>
           </button>
 
@@ -2796,7 +2798,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               setPowerActionFeedback(null);
               setShowPowerOffModal(true);
             }}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-950/90 hover:bg-rose-900 border border-rose-700/80 text-rose-200 text-xs font-bold transition-colors whitespace-nowrap"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-950/80 border border-slate-700/80 hover:border-rose-700/70 text-slate-200 hover:text-rose-200 text-xs font-medium transition-colors whitespace-nowrap"
             title="Detener trabajo y apagar completamente la Vank 9060 (STOP Ruida + corte 220V)"
           >
             <Power className="w-3.5 h-3.5 shrink-0 text-rose-400" />
@@ -2806,7 +2808,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition-colors whitespace-nowrap"
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white text-xs font-medium border border-slate-800 transition-colors whitespace-nowrap"
           >
             <X className="w-3.5 h-3.5 shrink-0" />
             <span>Volver</span>
@@ -2814,96 +2816,98 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
         </div>
       </header>
 
-      {/* 2. CUERPO PRINCIPAL: LIENZO 900x600 MM + DOCKS LATERALES ESTILO LIGHTBURN */}
+      {/* 2. CUERPO PRINCIPAL: LIENZO 900x600 MM + DOCKS LATERALES */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* ÁREA IZQUIERDA/CENTRAL: MESA DE TRABAJO DESPEJADA + PANEL INFERIOR DE LUPA 1:1 Y ENCUADRE */}
         <div className="flex-1 flex flex-col bg-[#080b10] relative min-w-0 overflow-hidden">
-          {/* Sub-barra compacta de vista de cámara, zoom interactivo, modo visual y simulador */}
-          <div className="py-1 bg-[#0e131b] border-b border-slate-800/90 px-2.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px] shrink-0">
-            <div className="flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setCameraView('tirada_roll');
-                  setCanvasZoom(1.0);
-                }}
-                className={`px-2 py-0.5 rounded font-bold transition whitespace-nowrap ${
-                  cameraView === 'tirada_roll'
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50'
-                    : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
-                }`}
-              >
-                🔍{' '}
-                {workbenchConfig.sheetWidthMm === 730 &&
-                workbenchConfig.sheetHeightMm === 600
-                  ? 'Rollo 73 cm'
-                  : `Retazo ${roundMm(workbenchConfig.sheetWidthMm / 10, 1)} cm`}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCameraView('occupied');
-                  setCanvasZoom(1.0);
-                }}
-                className={`px-2 py-0.5 rounded font-medium transition whitespace-nowrap ${
-                  cameraView === 'occupied'
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                    : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
-                }`}
-              >
-                Enfocar Tirada
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCameraView('sheet');
-                  setCanvasZoom(1.0);
-                }}
-                className={`px-2 py-0.5 rounded font-medium transition whitespace-nowrap ${
-                  cameraView === 'sheet'
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                    : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
-                }`}
-              >
-                Plancha {workbenchConfig.sheetWidthMm}×{workbenchConfig.sheetHeightMm}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCameraView('machine');
-                  setCanvasZoom(1.0);
-                }}
-                className={`px-2 py-0.5 rounded font-medium transition whitespace-nowrap ${
-                  cameraView === 'machine'
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                    : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
-                }`}
-              >
-                Mesa 900×600
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCameraView('3d_machine');
-                }}
-                className={`px-2 py-0.5 rounded font-bold transition whitespace-nowrap ${
-                  cameraView === '3d_machine'
-                    ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/60'
-                    : 'bg-slate-900 text-indigo-300 hover:text-white border border-slate-800'
-                }`}
-                title="Vista 3D WebGL interactiva de la mesa Vank 9060 con cabezal láser y piezas"
-              >
-                🧊 3D Vank
-              </button>
+          {/* Sub-barra limpia de cámara, zoom, estilo visual y resumen */}
+          <div className="py-1.5 bg-[#0d121a] border-b border-slate-800/80 px-3 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Control segmentado único de vista de cámara */}
+              <div className="inline-flex items-center bg-slate-950/90 border border-slate-800 rounded-lg p-0.5 gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCameraView('tirada_roll');
+                    setCanvasZoom(1.0);
+                  }}
+                  className={`px-2 py-1 rounded-md font-medium transition whitespace-nowrap ${
+                    cameraView === 'tirada_roll'
+                      ? 'bg-slate-800 text-cyan-200 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {workbenchConfig.sheetWidthMm === 730 &&
+                  workbenchConfig.sheetHeightMm === 600
+                    ? 'Rollo 73 cm'
+                    : `Retazo ${roundMm(workbenchConfig.sheetWidthMm / 10, 1)} cm`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCameraView('occupied');
+                    setCanvasZoom(1.0);
+                  }}
+                  className={`px-2 py-1 rounded-md font-medium transition whitespace-nowrap ${
+                    cameraView === 'occupied'
+                      ? 'bg-slate-800 text-cyan-200 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Tirada
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCameraView('sheet');
+                    setCanvasZoom(1.0);
+                  }}
+                  className={`px-2 py-1 rounded-md font-medium transition whitespace-nowrap ${
+                    cameraView === 'sheet'
+                      ? 'bg-slate-800 text-cyan-200 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Plancha {workbenchConfig.sheetWidthMm}×{workbenchConfig.sheetHeightMm}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCameraView('machine');
+                    setCanvasZoom(1.0);
+                  }}
+                  className={`px-2 py-1 rounded-md font-medium transition whitespace-nowrap ${
+                    cameraView === 'machine'
+                      ? 'bg-slate-800 text-cyan-200 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Mesa 900×600
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCameraView('3d_machine');
+                  }}
+                  className={`px-2 py-1 rounded-md font-semibold transition whitespace-nowrap ${
+                    cameraView === '3d_machine'
+                      ? 'bg-indigo-500/25 text-indigo-200 shadow-sm'
+                      : 'text-slate-400 hover:text-indigo-200'
+                  }`}
+                  title="Vista 3D WebGL interactiva de la mesa Vank 9060 con cabezal láser y piezas"
+                >
+                  3D Vank
+                </button>
+              </div>
 
               {/* Controles de Zoom Interactivo */}
-              <div className="flex items-center bg-slate-900 border border-slate-800 rounded px-1 py-0.5 gap-0.5">
+              <div className="flex items-center bg-slate-950/90 border border-slate-800 rounded-lg px-1 py-0.5 gap-0.5">
                 <button
                   type="button"
                   onClick={() =>
                     setCanvasZoom((z) => roundMm(Math.max(0.75, z / 1.35), 2))
                   }
-                  className="px-1.5 rounded hover:bg-slate-800 text-slate-300 font-mono font-bold"
+                  className="px-1.5 py-0.5 rounded hover:bg-slate-800 text-slate-300 font-mono font-bold"
                   title="Alejar vista"
                 >
                   −
@@ -2911,7 +2915,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setCanvasZoom(1.0)}
-                  className="px-1 rounded hover:bg-slate-800 text-cyan-300 font-mono text-[10px] font-bold"
+                  className="px-1 py-0.5 rounded hover:bg-slate-800 text-slate-200 font-mono text-[10px] font-semibold"
                   title="Restablecer zoom 100%"
                 >
                   {Math.round(canvasZoom * 100)}%
@@ -2921,7 +2925,7 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                   onClick={() =>
                     setCanvasZoom((z) => roundMm(Math.min(8, z * 1.35), 2))
                   }
-                  className="px-1.5 rounded hover:bg-slate-800 text-slate-300 font-mono font-bold"
+                  className="px-1.5 py-0.5 rounded hover:bg-slate-800 text-slate-300 font-mono font-bold"
                   title="Acercar vista para ver etiquetas en grande"
                 >
                   +
@@ -2929,8 +2933,8 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               </div>
             </div>
 
-            {/* Selector de Estilo Visual + Lupa 1:1 + Simulador */}
-            <div className="flex flex-wrap items-center gap-1">
+            {/* Estilo Visual + Lupa 1:1 + Simulador + Resumen */}
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() =>
@@ -2940,28 +2944,28 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                       : 'technical_lightburn'
                   )
                 }
-                className={`px-2 py-0.5 rounded font-bold border transition whitespace-nowrap ${
+                className={`px-2 py-1 rounded-lg font-medium border transition whitespace-nowrap ${
                   canvasVisualMode === 'technical_lightburn'
-                    ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
-                    : 'bg-amber-950/60 border-amber-700/60 text-amber-200'
+                    ? 'bg-slate-900 border-slate-700 text-sky-200'
+                    : 'bg-amber-950/40 border-amber-700/50 text-amber-200'
                 }`}
                 title="Alternar entre Vista Técnica LightBurn (Alto Contraste C00/C01/C02) y Textura Realista de Material"
               >
                 {canvasVisualMode === 'technical_lightburn'
-                  ? '🎨 Alto Contraste'
-                  : '🪵 Textura Material'}
+                  ? 'Alto Contraste'
+                  : 'Textura Material'}
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowSingleLabelLoupe(!showSingleLabelLoupe)}
-                className={`px-2 py-0.5 rounded font-bold border transition whitespace-nowrap ${
+                className={`px-2 py-1 rounded-lg font-medium border transition whitespace-nowrap ${
                   showSingleLabelLoupe
-                    ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                    ? 'bg-slate-800 border-slate-700 text-emerald-300'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
                 }`}
               >
-                🔬 Lupa 1:1
+                Lupa 1:1
               </button>
 
               <button
@@ -3849,17 +3853,17 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
         </div>
 
         {/* PANEL LATERAL DERECHO: 3 PESTAÑAS LIMPIAS + DOCK FIJO SIEMPRE VISIBLE */}
-        <aside className="w-[380px] lg:w-[425px] xl:w-[475px] bg-[#0d1117] border-l border-slate-800 flex flex-col overflow-hidden shrink-0">
+        <aside className="w-[380px] lg:w-[425px] xl:w-[465px] bg-[#0d1117] border-l border-slate-800/90 flex flex-col overflow-hidden shrink-0">
           {/* BARRA DE PESTAÑAS SEGMENTADA */}
-          <div className="shrink-0 z-20 bg-[#111621]/95 backdrop-blur border-b border-slate-800 p-2">
-            <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[11px]">
+          <div className="shrink-0 z-20 bg-[#10151e] border-b border-slate-800/80 p-2">
+            <div className="grid grid-cols-3 gap-1 bg-slate-950/90 p-1 rounded-xl border border-slate-800/90 text-[11px]">
               <button
                 type="button"
                 onClick={() => setSidebarView('layers')}
-                className={`py-1.5 px-2 rounded-lg font-bold transition ${
+                className={`py-1.5 px-2 rounded-lg font-semibold transition ${
                   sidebarView === 'layers'
-                    ? 'bg-cyan-500 text-slate-950 shadow'
-                    : 'text-slate-400 hover:text-white'
+                    ? 'bg-slate-800 text-cyan-200 border border-cyan-500/35 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
                 }`}
               >
                 1. Velocidad y Potencia
@@ -3867,10 +3871,10 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               <button
                 type="button"
                 onClick={() => setSidebarView('jobs')}
-                className={`py-1.5 px-2 rounded-lg font-bold transition ${
+                className={`py-1.5 px-2 rounded-lg font-semibold transition ${
                   sidebarView === 'jobs'
-                    ? 'bg-cyan-500 text-slate-950 shadow'
-                    : 'text-slate-400 hover:text-white'
+                    ? 'bg-slate-800 text-cyan-200 border border-cyan-500/35 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
                 }`}
               >
                 {workbenchConfig.sheetWidthMm === 730 &&
@@ -3881,10 +3885,10 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
               <button
                 type="button"
                 onClick={() => setSidebarView('laser')}
-                className={`py-1.5 px-2 rounded-lg font-bold transition ${
+                className={`py-1.5 px-2 rounded-lg font-semibold transition ${
                   sidebarView === 'laser'
-                    ? 'bg-cyan-500 text-slate-950 shadow'
-                    : 'text-slate-400 hover:text-white'
+                    ? 'bg-slate-800 text-cyan-200 border border-cyan-500/35 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
                 }`}
               >
                 3. Origen y Conexión
@@ -4237,47 +4241,15 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                         )}
                       </div>
 
-                      {/* POTENCIA 2 (tubo 2): vacío = igual a la Potencia 1 */}
-                      <div className="grid grid-cols-2 gap-2">
-                        {(['minPower2Percent', 'maxPower2Percent'] as const).map((field) => {
-                          const isMax = field === 'maxPower2Percent';
-                          const fallback = isMax
-                            ? layer.maxPowerPercent
-                            : layer.minPowerPercent ?? layer.maxPowerPercent;
-                          return (
-                            <label key={field} className="block">
-                              <span className="text-[10px] text-orange-300 font-semibold block mb-0.5">
-                                {isMax ? 'Pot. 2 Máx (%)' : 'Pot. 2 Mín (%)'}
-                              </span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={100}
-                                step={0.5}
-                                aria-label={`Potencia 2 ${isMax ? 'máxima' : 'mínima'} ${layer.code}`}
-                                placeholder={fallback !== null && fallback !== undefined ? `= ${fallback}` : '= Pot. 1'}
-                                value={layer[field] ?? ''}
-                                onChange={(e) =>
-                                  handleUpdateLayer(layer.cutIndex, {
-                                    [field]: e.target.value === '' ? null : Number(e.target.value),
-                                  })
-                                }
-                                className="w-full bg-slate-950 border border-slate-700/90 focus:border-orange-500 rounded-lg px-2 py-1.5 text-xs font-mono font-bold text-white"
-                              />
-                            </label>
-                          );
-                        })}
-                      </div>
-
                       {isEngraveLayer && layer.mode !== 'line' && <EngravingQualityControl
                         intervalMm={layer.lineIntervalMm}
                         onIntervalChange={lineIntervalMm => handleUpdateLayer(layer.cutIndex, { lineIntervalMm })}
                         onRestoreDefaults={() => handleUpdateLayer(layer.cutIndex, { ...DEFAULT_ENGRAVING, imageDitherMode: 'threshold' })} />}
-                      {/* FILA 3: DESPLEGABLE LIMPIO DE AJUSTES AVANZADOS DE CAPA */}
+                      {/* FILA 3: DESPLEGABLE LIMPIO DE AJUSTES AVANZADOS DE CAPA (INCL. TUBO 2) */}
                       <details className="group pt-1 border-t border-slate-800/80">
                         <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200 flex items-center justify-between select-none">
                           <span>
-                            Más ajustes ({layer.mode !== 'line' ? `${Math.round(25.4 / Math.max(0.02, layer.lineIntervalMm))} DPI · Tramado · Pot. mín` : 'Modo · Kerf · Overcut · Aire'}) ▾
+                            Más ajustes ({layer.mode !== 'line' ? `${Math.round(25.4 / Math.max(0.02, layer.lineIntervalMm))} DPI · Tramado · Tubo 2` : 'Modo · Kerf · Overcut · Tubo 2'}) ▾
                           </span>
                           <span className="text-[10px] font-mono text-slate-500">
                             Orden #{idx + 1}
@@ -4285,6 +4257,37 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                         </summary>
 
                         <div className="pt-2.5 space-y-2.5">
+                          {/* POTENCIA 2 (tubo 2): vacío = igual a la Potencia 1 */}
+                          <div className="grid grid-cols-2 gap-2">
+                            {(['minPower2Percent', 'maxPower2Percent'] as const).map((field) => {
+                              const isMax = field === 'maxPower2Percent';
+                              const fallback = isMax
+                                ? layer.maxPowerPercent
+                                : layer.minPowerPercent ?? layer.maxPowerPercent;
+                              return (
+                                <label key={field} className="block">
+                                  <span className="text-[10px] text-slate-400 block">
+                                    {isMax ? 'Pot. 2 Máx (%) · Tubo 2' : 'Pot. 2 Mín (%) · Tubo 2'}
+                                  </span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={100}
+                                    step={0.5}
+                                    aria-label={`Potencia 2 ${isMax ? 'máxima' : 'mínima'} ${layer.code}`}
+                                    placeholder={fallback !== null && fallback !== undefined ? `= ${fallback}` : '= Pot. 1'}
+                                    value={layer[field] ?? ''}
+                                    onChange={(e) =>
+                                      handleUpdateLayer(layer.cutIndex, {
+                                        [field]: e.target.value === '' ? null : Number(e.target.value),
+                                      })
+                                    }
+                                    className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-xs text-white"
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
                           {layer.mode !== 'line' ? (
                             <div className="grid grid-cols-4 gap-2">
                               <label className="block">
@@ -6382,73 +6385,78 @@ export const VankWorkbenchModal: React.FC<VankWorkbenchModalProps> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  disabled={!validation.isValidForMachineSend || isSendingToRuida}
-                  title={
-                    !validation.isValidForMachineSend
-                      ? 'Configurá velocidad y potencia válidas sin superposiciones en la plancha'
-                      : !safetyConfirmed
-                        ? 'Requiere marcar el check de seguridad arriba del botón'
-                        : `Enviar trabajo a Vank 9060 (${workbenchConfig.ruidaIpAddress})`
-                  }
-                  onClick={() => void handleSendToVankRuida()}
-                  className="py-2 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-extrabold text-[11px] flex items-center justify-center gap-1 shadow"
-                >
-                  <Send className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    {isSendingToRuida ? 'Enviando...' : 'Enviar a Vank'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!validation.isValidForExport}
-                  onClick={() => void handleOpenOrSaveLbrn2(true)}
-                  className="py-2 px-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white font-bold text-[11px] flex items-center justify-center gap-1 shadow"
-                >
-                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                  <span>Abrir LightBurn</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!validation.isValidForMachineSend}
-                  onClick={() => void handleDownloadRdFile()}
-                  className="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-emerald-300 font-bold text-[11px] flex items-center justify-center gap-1"
-                >
-                  <Download className="w-3.5 h-3.5 shrink-0" />
-                  <span>Guardar .RD</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!validation.isValidForExport}
-                  onClick={() => void handleExportWorkbenchVector('dxf')}
-                  title="Exportar plancha DXF R12 1:1 mm con alta precisión"
-                  className="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-amber-700/60 text-amber-200 font-bold text-[11px] flex items-center justify-center gap-1"
-                >
-                  <FileCode2 className="w-3.5 h-3.5 shrink-0 text-amber-400" />
-                  <span>Guardar DXF</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!validation.isValidForExport}
-                  onClick={() => void handleExportWorkbenchVector('ai')}
-                  title="Exportar plancha Adobe Illustrator .AI 1:1 mm multi-capa"
-                  className="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-orange-700/60 text-orange-200 font-bold text-[11px] flex items-center justify-center gap-1"
-                >
-                  <FileCode2 className="w-3.5 h-3.5 shrink-0 text-orange-400" />
-                  <span>Guardar .AI</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!validation.isValidForExport}
-                  onClick={handleExportWorkbenchSvg}
-                  title="Exportar tirada completa SVG 1:1 mm"
-                  className="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-cyan-200 font-bold text-[11px] flex items-center justify-center gap-1"
-                >
-                  <FileCode2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
-                  <span>Guardar .SVG</span>
-                </button>
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!validation.isValidForMachineSend || isSendingToRuida}
+                    title={
+                      !validation.isValidForMachineSend
+                        ? 'Configurá velocidad y potencia válidas sin superposiciones en la plancha'
+                        : !safetyConfirmed
+                          ? 'Requiere marcar el check de seguridad arriba del botón'
+                          : `Enviar trabajo a Vank 9060 (${workbenchConfig.ruidaIpAddress})`
+                    }
+                    onClick={() => void handleSendToVankRuida()}
+                    className="col-span-2 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+                  >
+                    <Send className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {isSendingToRuida ? 'Enviando...' : 'Enviar a Vank'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!validation.isValidForExport}
+                    onClick={() => void handleOpenOrSaveLbrn2(true)}
+                    className="py-2.5 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-cyan-500/40 text-cyan-200 font-semibold text-[11px] flex items-center justify-center gap-1 transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
+                    <span>LightBurn</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!validation.isValidForMachineSend}
+                    onClick={() => void handleDownloadRdFile()}
+                    className="py-1.5 px-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 hover:text-white font-medium text-[10.5px] flex items-center justify-center gap-1 transition-colors"
+                  >
+                    <Download className="w-3 h-3 shrink-0 text-emerald-400" />
+                    <span>Guardar .RD</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!validation.isValidForExport}
+                    onClick={() => void handleExportWorkbenchVector('dxf')}
+                    title="Exportar plancha DXF R12 1:1 mm con alta precisión"
+                    className="py-1.5 px-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 hover:text-white font-medium text-[10.5px] flex items-center justify-center gap-1 transition-colors"
+                  >
+                    <FileCode2 className="w-3 h-3 shrink-0 text-amber-400" />
+                    <span>DXF</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!validation.isValidForExport}
+                    onClick={() => void handleExportWorkbenchVector('ai')}
+                    title="Exportar plancha Adobe Illustrator .AI 1:1 mm multi-capa"
+                    className="py-1.5 px-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 hover:text-white font-medium text-[10.5px] flex items-center justify-center gap-1 transition-colors"
+                  >
+                    <FileCode2 className="w-3 h-3 shrink-0 text-orange-400" />
+                    <span>.AI</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!validation.isValidForExport}
+                    onClick={handleExportWorkbenchSvg}
+                    title="Exportar tirada completa SVG 1:1 mm"
+                    className="py-1.5 px-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-300 hover:text-white font-medium text-[10.5px] flex items-center justify-center gap-1 transition-colors"
+                  >
+                    <FileCode2 className="w-3 h-3 shrink-0 text-cyan-400" />
+                    <span>.SVG</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}

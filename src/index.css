@@ -36,7 +36,7 @@
 
 /* Studio chrome: clear hierarchy, quiet surfaces and consistent controls. */
 .studio-shell { color-scheme: dark; --studio-line: #293240; --studio-muted: #a6b1c2; }
-.studio-header { min-height: 72px; height: auto; gap: 20px; padding: 14px 24px; background: #151b24; }
+.studio-header { min-height: 62px; height: auto; gap: 16px; padding: 10px 20px; background: #131922; }
 .studio-brand { font-size: 16px; letter-spacing: -.4px; white-space: nowrap; }
 .studio-brand-mark { width: 24px; height: 24px; border: 6px solid #67d4e4; border-radius: 8px; transform: rotate(-12deg); }
 .studio-header > div { min-width: 0; }
@@ -48,7 +48,7 @@
 .studio-shell :is(button, input, select, label:has(input[type=file])):focus-visible { outline: 2px solid #67d4e4; outline-offset: 3px; }
 .studio-shell input:not([type=checkbox]):not([type=range]):not([type=file]), .studio-shell select { min-height: 36px; border-radius: 8px; padding: 7px 10px; font-size: 13px; }
 .studio-shell input[type=checkbox] { accent-color: #22bdd2; }
-.studio-steps { height: 64px; padding: 10px 24px; gap: 24px; background: #111720; }
+.studio-steps { height: 50px; padding: 8px 20px; gap: 20px; background: #0f141d; }
 .studio-steps > div:first-child { max-width: 850px; }
 .studio-steps button { min-height: 38px; white-space: nowrap; }
 .studio-steps button:not([aria-current]) { background: transparent; border-color: transparent; color: #a6b1c2; }
@@ -96,7 +96,7 @@
 }
 
 /* Astra workspace refinement: persistent document context and quieter cards. */
-.studio-header { min-height: 80px; }
+.studio-header { min-height: 62px; }
 .studio-project-fields label { display: flex; flex-direction: column; gap: 4px; }
 .studio-project-fields label > span { font-size: 10px; letter-spacing: .08em; color: #9daabd; text-transform: uppercase; }
 .studio-header .studio-project-fields label { cursor: text; }

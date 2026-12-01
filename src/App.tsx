@@ -1916,7 +1916,7 @@ export function App() {
 
           <button
             onClick={() => handleSendToWorkbench('open_only', 'layers')}
-            className="flex items-center gap-1.5 px-2.5 py-1 text-xs bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700/80 rounded text-emerald-300 font-semibold transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 rounded text-emerald-200 font-semibold transition-colors"
             title="Abrir Mesa de Trabajo Vank 9060 (Calibración de Capas, Rollo 73 cm y Envío a Máquina)"
           >
             <Layers className="w-3.5 h-3.5 text-emerald-400" />
@@ -2001,10 +2001,10 @@ export function App() {
 
           <button
             onClick={handleCreateNewBlankOrder}
-            className="flex items-center gap-1.5 px-2.5 py-1 text-xs bg-cyan-950/70 hover:bg-cyan-900 border border-cyan-800 rounded text-cyan-300 transition-colors"
+            className="flex items-center gap-1.5 px-2.5 py-1 text-xs bg-slate-800/80 hover:bg-slate-700 border border-slate-700 rounded text-slate-200 transition-colors"
             title="Crear nueva etiqueta en blanco (sin agujeros por defecto)"
           >
-            <FilePlus2 className="w-3.5 h-3.5" />
+            <FilePlus2 className="w-3.5 h-3.5 text-cyan-400" />
             <span>+ Nuevo</span>
           </button>
         </div>
