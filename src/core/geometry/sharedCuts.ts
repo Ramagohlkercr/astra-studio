@@ -177,7 +177,7 @@ export function detectDesignCutShapeCategory(
  * Devuelve la separación óptima X e Y entre etiquetas según la forma detectada:
  * - Rectangular → 0 mm (aprovechamiento máximo sin desperdicio entre piezas)
  * - Circular / Ovalada → 1 mm X / 1 mm Y
- * - Contorno redondeado o especial → 0.5 mm X / 0.5 mm Y
+ * - Contorno redondeado o especial → 0 mm X / 0 mm Y
  */
 export function getRecommendedSpacingForDesign(
   design: LabelDesign,
@@ -207,9 +207,9 @@ export function getRecommendedSpacingForDesign(
   }
   return {
     shapeCategory,
-    gapXMm: 0.5,
-    gapYMm: 0.5,
-    label: 'Contorno especial · 0.5 mm',
+    gapXMm: 0,
+    gapYMm: 0,
+    label: 'Contorno especial · 0 mm',
   };
 }
 

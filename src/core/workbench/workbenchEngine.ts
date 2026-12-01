@@ -1201,7 +1201,7 @@ export function autoArrangeWorkbenchJobs(
 
 /**
  * Detecta la forma de corte real de un trabajo de la mesa y devuelve su separación X/Y recomendada
- * (0 mm para rectangular, 1 mm para circular/ovalado, 0.5 mm para otros contornos).
+ * (0 mm para rectangular/contorno especial, 1 mm para circular/ovalado).
  */
 export function getWorkbenchJobSpacingByShape(job: WorkbenchJobItem): {
   shapeCategory: DetectedCutShapeCategory;
@@ -1218,7 +1218,7 @@ export function getWorkbenchJobSpacingByShape(job: WorkbenchJobItem): {
 /**
  * Aplica la configuración óptima de Aprovechamiento Máximo de Plancha/Rollo:
  * - Margen perimetral compacto (2 mm)
- * - Detección automática de forma por trabajo: Rectangular → 0 mm X/Y, Circular → 1 mm X/Y, Otros → 0.5 mm
+ * - Detección automática de forma por trabajo: Rectangular / Contorno especial → 0 mm X/Y, Circular → 1 mm X/Y
  * - Evaluación automática de rotación 0° vs 90° por trabajo para menor avance de rollo
  * - Comparación multi-ordenamiento (trabajos más altos primero vs orden original)
  * - Intercalado continuo 2D de bolsillos sin huecos vacíos entre logos.
@@ -1775,7 +1775,7 @@ export function analyzeStepMaterialSavings(
 
 /**
  * Construye una NestingConfig optimizada para máximo aprovechamiento del ancho de plancha/rollo.
- * Detecta la forma: Rectangular → 0 mm X/Y; Circular → 1 mm X/Y; Otros → 0.5 mm X/Y.
+ * Detecta la forma: Rectangular / Contorno especial → 0 mm X/Y; Circular → 1 mm X/Y.
  */
 export function buildOptimalSavingNestingConfig(
   design: LabelDesign,

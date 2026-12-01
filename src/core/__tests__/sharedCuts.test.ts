@@ -71,4 +71,8 @@ it('detects rectangular (0mm) and circular (1mm) geometry reliably', () => {
   expect(getRecommendedSpacingForDesign({ ...createBlankLabelDesign(30, 30, 'custom_polygon'), elements: [] }, circlePts)).toMatchObject({
     shapeCategory: 'circular', gapXMm: 1, gapYMm: 1,
   });
+  const roundedTag = { ...createBlankLabelDesign(80, 45, 'rounded_rect'), cornerRadiusMm: 4, elements: [] };
+  expect(getRecommendedSpacingForDesign(roundedTag)).toMatchObject({
+    shapeCategory: 'other', gapXMm: 0, gapYMm: 0, label: 'Contorno especial · 0 mm',
+  });
 });
