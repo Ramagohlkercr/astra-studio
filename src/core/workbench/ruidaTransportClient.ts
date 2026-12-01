@@ -45,6 +45,28 @@ export interface RuidaMotionParamsResponse {
   speed_factor: number | null;
 }
 
+export interface RuidaRotaryTelemetryResponse {
+  reachable: boolean;
+  transport_mode: string | null;
+  latency_ms: number | null;
+  state_bits: number;
+  is_running: boolean;
+  is_paused: boolean;
+  is_framing: boolean;
+  max_speed_x_mm_s: number | null;
+  max_speed_y_mm_s: number | null;
+  cut_accel_x_mm_s2: number | null;
+  cut_accel_y_mm_s2: number | null;
+  scan_accel_y_mm_s2: number | null;
+  idle_speed_mm_s: number | null;
+  speed_factor: number | null;
+  y_step_register_raw: number | null;
+  u_step_register_raw: number | null;
+  axis_flags_raw: number | null;
+  files_count: number;
+  rotary_file_names: string[];
+}
+
 /**
  * Consulta en tiempo real (solo lectura) los flags de ejecución de la Ruida RDC8445S
  * (`running`, `paused`, `framing`) para disparar cronómetro y alerta automática de fin.
@@ -117,6 +139,49 @@ export async function queryVankRuidaMotionParams(params: {
       scan_accel_y_mm_s2: null,
       speed_factor: null,
     };
+  }
+}
+
+/**
+ * Consulta segura (solo lectura) de telemetría de ejes Y/U, estado vivo y archivos en Vank 9060
+ * para detección automática de conexión del rotativo y sincronización de calibración.
+ */
+export async function queryVankRuidaRotaryTelemetry(params: {
+  ip: string;
+  port: number;
+}): Promise<RuidaRotaryTelemetryResponse> {
+  const empty: RuidaRotaryTelemetryResponse = {
+    reachable: false,
+    transport_mode: null,
+    latency_ms: null,
+    state_bits: 0,
+    is_running: false,
+    is_paused: false,
+    is_framing: false,
+    max_speed_x_mm_s: null,
+    max_speed_y_mm_s: null,
+    cut_accel_x_mm_s2: null,
+    cut_accel_y_mm_s2: null,
+    scan_accel_y_mm_s2: null,
+    idle_speed_mm_s: null,
+    speed_factor: null,
+    y_step_register_raw: null,
+    u_step_register_raw: null,
+    axis_flags_raw: null,
+    files_count: 0,
+    rotary_file_names: [],
+  };
+  const cleanIp = params.ip.trim();
+  if (!isValidIpv4Address(cleanIp) || !isTauri()) {
+    return empty;
+  }
+  try {
+    return await invoke<RuidaRotaryTelemetryResponse>('query_ruida_rotary_telemetry', {
+      ip: cleanIp,
+      port: params.port,
+    });
+  } catch {
+    return empty;
   }
 }
 

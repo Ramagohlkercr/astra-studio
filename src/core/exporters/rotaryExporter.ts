@@ -1,5 +1,6 @@
 import {compileLabelGeometry, rasterImageTransform, roundMm} from '../geometry/geometryEngine';
 import {
+  computeEffectiveRotaryYScale,
   computeRotaryLayout,
   computeRotaryPhysicalSetup,
   DEFAULT_ROTARY_LAYER_PARAMS,
@@ -826,12 +827,13 @@ export function compileRotaryToRuidaRd(
     commandCount++;
   };
 
+  const yScale = computeEffectiveRotaryYScale(config);
   const cleanName = sanitizeRuidaJobName(ruidaJobName, 'ROTAT01');
   const normBounds = {
     minX: 0,
     minY: 0,
     maxX: roundMm(maxX - minX, 3),
-    maxY: roundMm(maxY - minY, 3),
+    maxY: roundMm((maxY - minY) * yScale, 3),
   };
 
   for (const cmd of buildRuidaProgramHeaderCommands({
@@ -865,7 +867,7 @@ export function compileRotaryToRuidaRd(
   emit([0xc6, 0x02, ...encodeRuidaPowerPercent(maxP)]);
 
   const toRotX = (x: number) => roundMm(x - bounds.minX, 3);
-  const toRotY = (y: number) => roundMm(y - bounds.minY, 3);
+  const toRotY = (y: number) => roundMm((y - bounds.minY) * yScale, 3);
 
   const passes = Math.max(1, Math.min(10, Math.round(layerParams.passes || 1)));
   for (let pass = 0; pass < passes; pass++) {
@@ -913,6 +915,125 @@ export function compileRotaryToRuidaRd(
     filenameSuggested: `${cleanName}_Rotativo_Vank9060.rd`,
     ruidaJobName: cleanName,
     totalPieces: layout.repeatCount,
+    activeLayersCount: 1,
+    boundingBoxMm: bounds,
+    commandCount,
+  };
+}
+
+/**
+ * Compila directamente en Astra Studio (sin abrir LightBurn) una rutina de calibración .RD
+ * para ejecutar en la Vank 9060:
+ * - 'spin_360': gira una circunferencia nominal completa (`π * D_ref * yScale`) y marca ticks de origen/cierre.
+ * - 'linear_ruler': graba marcas de referencia separadas `testSpanMm` (ej. 50 mm) con tick central para medir con calibre.
+ */
+export function compileRotaryCalibrationTestRd(params: {
+  config: RotaryConfig;
+  testMode: 'spin_360' | 'linear_ruler';
+  testSpanMm?: number;
+  drySpin?: boolean;
+  speedMmPerSec?: number;
+  markPowerPercent?: number;
+  ruidaJobName?: string;
+}): CompiledRuidaRdArtifact {
+  const {
+    config,
+    testMode,
+    testSpanMm = 50,
+    drySpin = false,
+    speedMmPerSec = 120,
+    markPowerPercent = 12,
+    ruidaJobName = 'ASTCAL01',
+  } = params;
+
+  const yScale = computeEffectiveRotaryYScale(config);
+  const refDiam = isTapered(config)
+    ? roundMm((config.objectDiameterMm + (config.endDiameterMm ?? config.objectDiameterMm)) / 2, 2)
+    : config.objectDiameterMm;
+  const nominalSpanMm =
+    testMode === 'spin_360'
+      ? roundMm(Math.PI * Math.max(5, refDiam), 3)
+      : roundMm(Math.max(10, Math.min(300, testSpanMm)), 3);
+  const scaledSpanMm = roundMm(nominalSpanMm * yScale, 3);
+
+  const safeSpeed = Math.max(10, Math.min(500, speedMmPerSec || 120));
+  const safePower = drySpin ? 0 : Math.max(1, Math.min(100, markPowerPercent || 12));
+  const cleanName = sanitizeRuidaJobName(ruidaJobName, 'ASTCAL01');
+
+  const raw: number[] = [];
+  let commandCount = 0;
+  const emit = (bytes: number[]) => {
+    for (const b of bytes) raw.push(b & 0xff);
+    commandCount++;
+  };
+
+  const bounds = {
+    minX: 0,
+    minY: 0,
+    maxX: 10,
+    maxY: scaledSpanMm,
+    width: 10,
+    height: scaledSpanMm,
+  };
+
+  for (const cmd of buildRuidaProgramHeaderCommands({
+    startFromMode: 'user_origin',
+    jobName: cleanName,
+    isRotary: true,
+  })) {
+    emit(cmd);
+  }
+  for (const cmd of buildRuidaEnvelopeBoundsCommands(bounds, { isRotary: true })) {
+    emit(cmd);
+  }
+
+  emit([0xca, 0x01, 0x12]);
+  emit([0xc9, 0x04, 0x00, ...encodeRuidaSpeedMmPerSec(safeSpeed)]);
+  emit([0xc6, 0x31, 0x00, ...encodeRuidaPowerPercent(safePower)]);
+  emit([0xc6, 0x32, 0x00, ...encodeRuidaPowerPercent(safePower)]);
+
+  emit([0xca, 0x02, 0x00]);
+  emit([0xc9, 0x02, ...encodeRuidaSpeedMmPerSec(safeSpeed)]);
+  emit([0xc6, 0x01, ...encodeRuidaPowerPercent(safePower)]);
+  emit([0xc6, 0x02, ...encodeRuidaPowerPercent(safePower)]);
+
+  const emitMarkLine = (x0: number, y0: number, x1: number, y1: number) => {
+    emit([0x88, ...encodeRuidaAbsCoordMm(x0), ...encodeRuidaAbsCoordMm(y0)]);
+    emit([0xa8, ...encodeRuidaAbsCoordMm(x1), ...encodeRuidaAbsCoordMm(y1)]);
+  };
+
+  if (testMode === 'spin_360') {
+    if (drySpin) {
+      // Desplazamiento limpio de 1 vuelta nominal (con micro-referencia potencia 0% para compatibilidad Ruida)
+      emitMarkLine(0, 0, 1, 0);
+      emit([0x88, ...encodeRuidaAbsCoordMm(0), ...encodeRuidaAbsCoordMm(scaledSpanMm)]);
+      emitMarkLine(0, scaledSpanMm, 1, scaledSpanMm);
+    } else {
+      emitMarkLine(2, 0, 8, 0);
+      emitMarkLine(2, scaledSpanMm, 8, scaledSpanMm);
+    }
+  } else {
+    emitMarkLine(2, 0, 8, 0);
+    emitMarkLine(3, roundMm(scaledSpanMm / 2, 3), 6, roundMm(scaledSpanMm / 2, 3));
+    emitMarkLine(2, scaledSpanMm, 8, scaledSpanMm);
+  }
+
+  // Retornar suavemente al punto de partida rotativo
+  emit([0x88, ...encodeRuidaAbsCoordMm(0), ...encodeRuidaAbsCoordMm(0)]);
+  appendRuidaProgramFooter(raw, emit, 0);
+
+  const rawUnscrambledBytes = Uint8Array.from(raw);
+  const rdBytes = new Uint8Array(rawUnscrambledBytes.length);
+  for (let i = 0; i < rawUnscrambledBytes.length; i++) {
+    rdBytes[i] = scrambleRuidaByte(rawUnscrambledBytes[i]);
+  }
+
+  return {
+    rdBytes,
+    rawUnscrambledBytes,
+    filenameSuggested: `${cleanName}_${testMode}_Vank9060.rd`,
+    ruidaJobName: cleanName,
+    totalPieces: 1,
     activeLayersCount: 1,
     boundingBoxMm: bounds,
     commandCount,

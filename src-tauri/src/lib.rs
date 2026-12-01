@@ -11,6 +11,7 @@ pub fn run() {
       ruida_transport::probe_ruida_connection,
       ruida_transport::query_ruida_machine_status,
       ruida_transport::query_ruida_motion_params,
+      ruida_transport::query_ruida_rotary_telemetry,
       ruida_transport::list_ruida_files,
       ruida_transport::send_ruida_panel_action,
       ruida_transport::trigger_smart_relay_http

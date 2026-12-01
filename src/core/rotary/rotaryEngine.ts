@@ -69,6 +69,12 @@ export interface RotaryConfig {
   designRotationDeg?: 0 | 90 | 180 | 270;
   /** Qué extremo del objeto queda mordido en el mandril izquierdo X=0 ('left_base' = base en mandril / boca a la derecha) */
   chuckSide?: 'left_base' | 'left_rim';
+  /** Factor de compensación en Y calculado por calibración directa de Astra Studio para .RD (1.0 por defecto) */
+  calibrationScaleY?: number;
+  /** Aplicar `calibrationScaleY` directamente al compilar .RD sin depender de LightBurn (true por defecto) */
+  applyScaleInRd?: boolean;
+  /** Estado de calibración sincronizado con el perfil activo */
+  calibrationStatus?: CalibrationStatus;
 }
 
 export interface RotaryPlacement {
@@ -321,7 +327,31 @@ export function sanitizeRotaryConfig(raw: unknown): RotaryConfig | undefined {
     rollerDiameterMm: rotaryType === 'roller'
       ? (ok(r.rollerDiameterMm) ? r.rollerDiameterMm : DEFAULT_ROTARY_CONFIG.rollerDiameterMm)
       : undefined,
+    calibrationScaleY:
+      ok(r.calibrationScaleY) && r.calibrationScaleY >= 0.1 && r.calibrationScaleY <= 10
+        ? roundMm(r.calibrationScaleY, 5)
+        : undefined,
+    applyScaleInRd: r.applyScaleInRd === undefined ? true : Boolean(r.applyScaleInRd),
+    calibrationStatus:
+      r.calibrationStatus === 'verified_physical' ||
+      r.calibrationStatus === 'calculated_pending' ||
+      r.calibrationStatus === 'uncalibrated'
+        ? r.calibrationStatus
+        : undefined,
   };
+}
+
+/**
+ * Factor de escala efectivo en Y aplicado al compilar .RD directo desde Astra Studio.
+ * Cuando está desactivado (`applyScaleInRd === false`, modo LightBurn Rotary Setup), devuelve 1.0.
+ */
+export function computeEffectiveRotaryYScale(config: RotaryConfig): number {
+  if (config.applyScaleInRd === false) return 1;
+  const raw = config.calibrationScaleY;
+  if (raw !== undefined && Number.isFinite(raw) && raw >= 0.1 && raw <= 10) {
+    return roundMm(raw, 5);
+  }
+  return 1;
 }
 
 /** Correct a known setting using a measured Test rotation; never sends movement. */

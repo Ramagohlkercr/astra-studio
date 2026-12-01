@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import {
+  computeEffectiveRotaryYScale,
   computeRotaryLayout,
   computeRotaryPhysicalSetup,
   DEFAULT_ROTARY_CONFIG,
@@ -25,8 +26,13 @@ import {
   saveRotaryRecipe,
   deleteRotaryRecipe,
   RotaryJobRecipe,
+  analyzeRuidaRotaryConnection,
+  applyDirectAstraCalibration,
+  RuidaRotaryTelemetrySnapshot,
+  FlatGantryRuidaBaseline,
 } from '../rotary/rotaryProfiles';
 import {
+  compileRotaryCalibrationTestRd,
   compileRotaryToRuidaRd,
   exportRotarySvg,
   exportRotaryDxf,
@@ -34,6 +40,7 @@ import {
   exportRotaryToLbrn2,
   buildRotaryInstructions,
 } from '../exporters/rotaryExporter';
+import { decodeRuidaAbsCoordMm } from '../workbench/ruidaCompiler';
 import { LabelDesign, LabelElement } from '../types';
 
 function createMockDesign(elements: LabelElement[] = []): LabelDesign {
@@ -446,6 +453,163 @@ describe('Módulo Rotativo — Auditoría y Correcciones Mandril Sanou (Vank 906
       );
       expect(compiled.rdBytes.length).toBeGreaterThan(20);
       expect(compiled.commandCount).toBeGreaterThan(0);
+    });
+  });
+
+  describe('8. Detección automática al conectar Vank 9060 y auto-calibración directa Astra Studio', () => {
+    it('detecta cambio de eje Y en telemetría al conectar rotativo y aplica calibración verificada al reconectar', () => {
+      const profiles = loadRotaryAccessoryProfiles();
+      const flatBaseline: FlatGantryRuidaBaseline = {
+        controllerIp: '192.168.0.195',
+        maxSpeedYMmS: 500,
+        cutAccelYMmS2: 3000,
+        yStepRegisterRaw: 3200,
+        capturedAtIso: '2026-12-01T10:00:00Z',
+      };
+
+      const offlineTelemetry: RuidaRotaryTelemetrySnapshot = {
+        reachable: false,
+        transport_mode: null,
+        latency_ms: null,
+        state_bits: 0,
+        is_running: false,
+        is_paused: false,
+        is_framing: false,
+        max_speed_x_mm_s: null,
+        max_speed_y_mm_s: null,
+        cut_accel_x_mm_s2: null,
+        cut_accel_y_mm_s2: null,
+        scan_accel_y_mm_s2: null,
+        idle_speed_mm_s: null,
+        speed_factor: null,
+        y_step_register_raw: null,
+        u_step_register_raw: null,
+        axis_flags_raw: null,
+        files_count: 0,
+        rotary_file_names: [],
+      };
+      const offlineAnalysis = analyzeRuidaRotaryConnection({
+        telemetry: offlineTelemetry,
+        profiles,
+        activeProfileId: 'vank-sanou-chuck',
+        controllerIp: '192.168.0.195',
+        flatBaseline,
+      });
+      expect(offlineAnalysis.connected).toBe(false);
+      expect(offlineAnalysis.detectionState).toBe('disconnected');
+
+      // Conecta Vank 9060 con telemetría rotativa (vel Y reducida a 160 mm/s y registro pasos en 6400 -> ratio 0.5)
+      const rotaryTelemetry: RuidaRotaryTelemetrySnapshot = {
+        ...offlineTelemetry,
+        reachable: true,
+        transport_mode: 'TCP_PK',
+        latency_ms: 4,
+        max_speed_y_mm_s: 160,
+        cut_accel_y_mm_s2: 800,
+        y_step_register_raw: 6400,
+        rotary_file_names: ['ROTAT01'],
+      };
+      const firstConnect = analyzeRuidaRotaryConnection({
+        telemetry: rotaryTelemetry,
+        profiles,
+        activeProfileId: 'vank-sanou-chuck',
+        controllerIp: '192.168.0.195',
+        flatBaseline,
+      });
+      expect(firstConnect.connected).toBe(true);
+      expect(firstConnect.hardwareSignalDetected).toBe(true);
+      expect(firstConnect.detectionState).toBe('connected_rotary_signal');
+      expect(firstConnect.telemetryYStepRatio).toBe(0.5);
+      expect(firstConnect.autoCalibration.applied).toBe(true);
+      expect(firstConnect.autoCalibration.calibrationScaleY).toBe(0.5);
+
+      // Calibrar directamente en Astra Studio (p. ej. Mandril giró 180° en test de 360° -> factor 2.000x)
+      const directRes = applyDirectAstraCalibration({
+        profileId: 'vank-sanou-chuck',
+        method: 'angular_360',
+        currentSteps: 3200,
+        currentScaleY: 1,
+        expectedValue: 360,
+        measuredValue: 180,
+        controllerIp: '192.168.0.195',
+      });
+      expect(directRes.success).toBe(true);
+      expect(directRes.computedSteps).toBe(6400);
+      expect(directRes.calibrationScaleY).toBe(2);
+      expect(directRes.updatedProfile?.calibrationStatus).toBe('verified_physical');
+      expect(directRes.updatedProfile?.linkedControllerIp).toBe('192.168.0.195');
+
+      // Al volver a conectar la máquina más tarde, debe auto-aplicar la calibración verificada automáticamente
+      const reconnectAnalysis = analyzeRuidaRotaryConnection({
+        telemetry: { ...rotaryTelemetry, y_step_register_raw: null },
+        profiles: directRes.updatedProfiles,
+        activeProfileId: 'vank-roller-standard',
+        controllerIp: '192.168.0.195',
+        flatBaseline,
+      });
+      expect(reconnectAnalysis.autoCalibration.applied).toBe(true);
+      expect(reconnectAnalysis.autoCalibration.source).toBe('verified_profile');
+      expect(reconnectAnalysis.recommendedProfile.id).toBe('vank-sanou-chuck');
+      expect(reconnectAnalysis.autoCalibration.stepsPerRotation).toBe(6400);
+      expect(reconnectAnalysis.autoCalibration.calibrationScaleY).toBe(2);
+    });
+
+    it('compila rutina ASTCAL01 en .RD y aplica la escala Y calibrada directamente al compilar trabajos .RD', () => {
+      const design = createMockDesign([createTextElement('t-cal', true)]);
+      const baseCfg: RotaryConfig = {
+        ...DEFAULT_ROTARY_CONFIG,
+        rotaryType: 'chuck',
+        objectDiameterMm: 80,
+        usefulLengthMm: 120,
+        calibrationScaleY: 1,
+        applyScaleInRd: true,
+      };
+      const scaledCfg: RotaryConfig = {
+        ...baseCfg,
+        calibrationScaleY: 2.0,
+        applyScaleInRd: true,
+      };
+      expect(computeEffectiveRotaryYScale(scaledCfg)).toBe(2.0);
+      expect(computeEffectiveRotaryYScale({ ...scaledCfg, applyScaleInRd: false })).toBe(1);
+
+      const calRd = compileRotaryCalibrationTestRd({
+        config: scaledCfg,
+        testMode: 'spin_360',
+        drySpin: true,
+      });
+      expect(calRd.ruidaJobName).toBe('ASTCAL01');
+      // Circunferencia Ø 80 mm = 251.327 mm × 2.0 = 502.655 mm en Y del binario .RD
+      expect(calRd.boundingBoxMm.maxY).toBeCloseTo(Math.PI * 80 * 2.0, 1);
+
+      const layer = {
+        mode: 'line' as const,
+        speedMmPerSec: 250,
+        maxPowerPercent: 25,
+        minPowerPercent: 20,
+        lineIntervalMm: 0.08,
+        passes: 1,
+        airAssist: true,
+        bidirectional: true,
+        crossHatch: false,
+        overscanPercent: 2.5,
+      };
+      const unscaledJobRd = compileRotaryToRuidaRd(design, baseCfg, layer, 'UNSCAL1');
+      const scaledJobRd = compileRotaryToRuidaRd(design, scaledCfg, layer, 'SCAL01');
+
+      // Extraer coordenada Y máxima de los comandos 0xA8 en ambos archivos .RD
+      const extractMaxCutY = (raw: Uint8Array): number => {
+        let maxY = 0;
+        for (let i = 0; i + 10 < raw.length; i++) {
+          if (raw[i] === 0xa8 || raw[i] === 0x88) {
+            const y = decodeRuidaAbsCoordMm(Array.from(raw.slice(i + 6, i + 11)));
+            if (y > maxY) maxY = y;
+          }
+        }
+        return maxY;
+      };
+      const y1 = extractMaxCutY(unscaledJobRd.rawUnscrambledBytes);
+      const y2 = extractMaxCutY(scaledJobRd.rawUnscrambledBytes);
+      expect(y2).toBeCloseTo(y1 * 2.0, 1);
     });
   });
 });

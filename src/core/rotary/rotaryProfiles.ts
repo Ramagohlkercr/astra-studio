@@ -51,6 +51,13 @@ export interface RotaryAccessoryProfile {
   /** Valor anterior de pasos por vuelta antes de la última modificación (permite deshacer) */
   previousStepsPerRotation?: number;
 
+  /** Factor multiplicador directo en eje Y calculado por Astra Studio para compilar .RD sin LightBurn */
+  calibrationScaleY?: number;
+  /** IP de la controladora Ruida donde se calibró/conectó por última vez */
+  linkedControllerIp?: string;
+  /** Si debe auto-aplicar la calibración guardada apenas conecta la máquina */
+  autoCalibrateOnConnect?: boolean;
+
   /** Retrocompatibilidad con esquemas anteriores */
   isCalibrated?: boolean;
   calibratedAtIso?: string;
@@ -285,6 +292,7 @@ export function revertCalibrationOnProfile(
     stepsPerRotation: existing.previousStepsPerRotation,
     proposedStepsPerRotation: undefined,
     previousStepsPerRotation: undefined,
+    calibrationScaleY: 1,
     calibrationStatus: 'uncalibrated',
     isCalibrated: false,
     calibratedAtIso: undefined,
@@ -337,6 +345,13 @@ export function sanitizeAccessoryProfile(raw: unknown): RotaryAccessoryProfile |
 
   const isCalibrated = calibrationStatus === 'verified_physical';
 
+  const rawScaleY =
+    p.calibrationScaleY !== undefined ? Number(p.calibrationScaleY) : undefined;
+  const calibrationScaleY =
+    rawScaleY !== undefined && Number.isFinite(rawScaleY) && rawScaleY >= 0.1 && rawScaleY <= 10
+      ? roundMm(rawScaleY, 5)
+      : undefined;
+
   return {
     id: p.id,
     name: p.name,
@@ -347,6 +362,10 @@ export function sanitizeAccessoryProfile(raw: unknown): RotaryAccessoryProfile |
     calibrationStatus,
     proposedStepsPerRotation: propSteps,
     previousStepsPerRotation: prevSteps,
+    calibrationScaleY,
+    linkedControllerIp: typeof p.linkedControllerIp === 'string' ? p.linkedControllerIp : undefined,
+    autoCalibrateOnConnect:
+      p.autoCalibrateOnConnect === undefined ? true : Boolean(p.autoCalibrateOnConnect),
     verificationEvidence: p.verificationEvidence,
     isCalibrated,
     calibratedAtIso: typeof p.calibratedAtIso === 'string' ? p.calibratedAtIso : undefined,
@@ -666,4 +685,440 @@ export function deleteRotaryRecipe(id: string): RotaryJobRecipe[] {
     }
   }
   return next;
+}
+
+// ============================================================================
+// DETECCIÓN AUTOMÁTICA DE CONEXIÓN + AUTO-CALIBRACIÓN EN VANK 9060 (ASTRA STUDIO)
+// ============================================================================
+
+export const STORAGE_KEY_FLAT_GANTRY_BASELINE = 'ASTRA_FLAT_GANTRY_BASELINE_V1';
+
+export interface FlatGantryRuidaBaseline {
+  controllerIp: string;
+  maxSpeedYMmS: number | null;
+  cutAccelYMmS2: number | null;
+  yStepRegisterRaw: number | null;
+  capturedAtIso: string;
+}
+
+export interface RuidaRotaryTelemetrySnapshot {
+  reachable: boolean;
+  transport_mode: string | null;
+  latency_ms: number | null;
+  state_bits: number;
+  is_running: boolean;
+  is_paused: boolean;
+  is_framing: boolean;
+  max_speed_x_mm_s: number | null;
+  max_speed_y_mm_s: number | null;
+  cut_accel_x_mm_s2: number | null;
+  cut_accel_y_mm_s2: number | null;
+  scan_accel_y_mm_s2: number | null;
+  idle_speed_mm_s: number | null;
+  speed_factor: number | null;
+  y_step_register_raw: number | null;
+  u_step_register_raw: number | null;
+  axis_flags_raw: number | null;
+  files_count: number;
+  rotary_file_names: string[];
+}
+
+export type RotaryConnectionDetectionState =
+  | 'disconnected'
+  | 'connected_rotary_signal'
+  | 'connected_stepper_y_ready';
+
+export interface RotaryAutoConnectAnalysis {
+  connected: boolean;
+  detectionState: RotaryConnectionDetectionState;
+  hardwareSignalDetected: boolean;
+  detectionReason: string;
+  telemetryYStepRatio: number | null;
+  recommendedProfile: RotaryAccessoryProfile;
+  autoCalibration: {
+    applied: boolean;
+    source: 'verified_profile' | 'telemetry_ratio' | 'pending_astra_test';
+    stepsPerRotation: number;
+    calibrationScaleY: number;
+    calibrationStatus: CalibrationStatus;
+    rotationDirection: RotaryDirection;
+    message: string;
+  };
+}
+
+export function loadFlatGantryBaseline(): FlatGantryRuidaBaseline | null {
+  const storage = getStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(STORAGE_KEY_FLAT_GANTRY_BASELINE);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<FlatGantryRuidaBaseline>;
+    if (!parsed || typeof parsed.controllerIp !== 'string') return null;
+    return {
+      controllerIp: parsed.controllerIp,
+      maxSpeedYMmS: typeof parsed.maxSpeedYMmS === 'number' ? parsed.maxSpeedYMmS : null,
+      cutAccelYMmS2: typeof parsed.cutAccelYMmS2 === 'number' ? parsed.cutAccelYMmS2 : null,
+      yStepRegisterRaw:
+        typeof parsed.yStepRegisterRaw === 'number' ? parsed.yStepRegisterRaw : null,
+      capturedAtIso:
+        typeof parsed.capturedAtIso === 'string' ? parsed.capturedAtIso : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveFlatGantryBaseline(
+  baseline: Omit<FlatGantryRuidaBaseline, 'capturedAtIso'>
+): FlatGantryRuidaBaseline {
+  const entry: FlatGantryRuidaBaseline = {
+    ...baseline,
+    capturedAtIso: new Date().toISOString(),
+  };
+  const storage = getStorage();
+  if (storage) {
+    try {
+      storage.setItem(STORAGE_KEY_FLAT_GANTRY_BASELINE, JSON.stringify(entry));
+    } catch {
+      // Ignorar fallo de cuota
+    }
+  }
+  return entry;
+}
+
+/**
+ * Analiza la telemetría real de la Vank 9060 (Ruida RDC8445S) cuando se conecta el rotativo:
+ * - Detecta si los registros de eje Y / velocidad Y muestran perfil rotativo activo o conexión en eje Y paso a paso.
+ * - Selecciona automáticamente el perfil verificado vinculado a esa controladora y aplica su calibración.
+ */
+export function analyzeRuidaRotaryConnection(params: {
+  telemetry: RuidaRotaryTelemetrySnapshot;
+  profiles: RotaryAccessoryProfile[];
+  activeProfileId?: string;
+  controllerIp: string;
+  flatBaseline?: FlatGantryRuidaBaseline | null;
+}): RotaryAutoConnectAnalysis {
+  const { telemetry, profiles, activeProfileId, controllerIp, flatBaseline } = params;
+  const fallbackProfile =
+    profiles.find((p) => p.id === activeProfileId) ??
+    profiles.find((p) => p.id === 'vank-sanou-chuck') ??
+    profiles[0] ??
+    structuredClone(DEFAULT_ROTARY_ACCESSORY_PROFILES[0]);
+
+  // Priorizar perfil verificado físicamente asociado a esta controladora
+  const linkedVerified = profiles.find(
+    (p) =>
+      p.calibrationStatus === 'verified_physical' &&
+      p.linkedControllerIp === controllerIp &&
+      p.autoCalibrateOnConnect !== false
+  );
+  const anyVerified = profiles.find(
+    (p) => p.calibrationStatus === 'verified_physical' && p.autoCalibrateOnConnect !== false
+  );
+  const recommendedProfile =
+    fallbackProfile.calibrationStatus === 'verified_physical'
+      ? fallbackProfile
+      : linkedVerified ?? anyVerified ?? fallbackProfile;
+
+  if (!telemetry.reachable) {
+    return {
+      connected: false,
+      detectionState: 'disconnected',
+      hardwareSignalDetected: false,
+      detectionReason: `Vank 9060 (${controllerIp}) sin respuesta en red.`,
+      telemetryYStepRatio: null,
+      recommendedProfile,
+      autoCalibration: {
+        applied: false,
+        source: 'pending_astra_test',
+        stepsPerRotation: recommendedProfile.stepsPerRotation,
+        calibrationScaleY: recommendedProfile.calibrationScaleY ?? 1,
+        calibrationStatus: recommendedProfile.calibrationStatus,
+        rotationDirection: recommendedProfile.rotationDirection,
+        message: 'Conectá o encendé la Vank 9060 para detectar y auto-calibrar el rotativo.',
+      },
+    };
+  }
+
+  let telemetryYStepRatio: number | null = null;
+  if (
+    flatBaseline?.yStepRegisterRaw &&
+    flatBaseline.yStepRegisterRaw > 0 &&
+    telemetry.y_step_register_raw &&
+    telemetry.y_step_register_raw > 0
+  ) {
+    const ratio = flatBaseline.yStepRegisterRaw / telemetry.y_step_register_raw;
+    if (ratio >= 0.15 && ratio <= 6.0 && Math.abs(ratio - 1) > 0.02) {
+      telemetryYStepRatio = roundMm(ratio, 4);
+    }
+  }
+
+  const speedDroppedFromBaseline =
+    flatBaseline?.maxSpeedYMmS &&
+    telemetry.max_speed_y_mm_s &&
+    telemetry.max_speed_y_mm_s <= flatBaseline.maxSpeedYMmS * 0.72;
+  const accelDroppedFromBaseline =
+    flatBaseline?.cutAccelYMmS2 &&
+    telemetry.cut_accel_y_mm_s2 &&
+    telemetry.cut_accel_y_mm_s2 <= flatBaseline.cutAccelYMmS2 * 0.72;
+  const conservativeRotaryY =
+    telemetry.max_speed_y_mm_s !== null &&
+    telemetry.max_speed_y_mm_s > 0 &&
+    telemetry.max_speed_y_mm_s <= 260;
+  const hasRotaryFiles = telemetry.rotary_file_names.length > 0;
+
+  const hardwareSignalDetected = Boolean(
+    telemetryYStepRatio !== null ||
+      speedDroppedFromBaseline ||
+      accelDroppedFromBaseline ||
+      conservativeRotaryY ||
+      hasRotaryFiles
+  );
+
+  const detectionState: RotaryConnectionDetectionState = hardwareSignalDetected
+    ? 'connected_rotary_signal'
+    : 'connected_stepper_y_ready';
+
+  const signalParts: string[] = [];
+  if (telemetry.max_speed_y_mm_s !== null) {
+    signalParts.push(`Vel.máx Y=${Math.round(telemetry.max_speed_y_mm_s)} mm/s`);
+  }
+  if (telemetry.y_step_register_raw !== null && telemetry.y_step_register_raw > 0) {
+    signalParts.push(`Reg.Y=${telemetry.y_step_register_raw}`);
+  }
+  if (hasRotaryFiles) {
+    signalParts.push(`Archivos rot.: ${telemetry.rotary_file_names.slice(0, 2).join(', ')}`);
+  }
+
+  const detectionReason = hardwareSignalDetected
+    ? `Rotativo detectado en Vank 9060 (${signalParts.join(' · ') || telemetry.transport_mode || 'LAN'}).`
+    : `Vank 9060 conectada (${telemetry.transport_mode || 'LAN'}${telemetry.latency_ms ? ` · ${telemetry.latency_ms} ms` : ''}). En el cable de paso Y sin sensor electrónico, Astra Studio aplica y calibra directamente ${recommendedProfile.name}.`;
+
+  if (
+    recommendedProfile.calibrationStatus === 'verified_physical' &&
+    recommendedProfile.autoCalibrateOnConnect !== false
+  ) {
+    const scaleY = roundMm(recommendedProfile.calibrationScaleY ?? 1, 5);
+    return {
+      connected: true,
+      detectionState,
+      hardwareSignalDetected,
+      detectionReason,
+      telemetryYStepRatio,
+      recommendedProfile,
+      autoCalibration: {
+        applied: true,
+        source: 'verified_profile',
+        stepsPerRotation: recommendedProfile.stepsPerRotation,
+        calibrationScaleY: scaleY,
+        calibrationStatus: 'verified_physical',
+        rotationDirection: recommendedProfile.rotationDirection,
+        message: `Auto-calibrado al conectar: "${recommendedProfile.name}" activo (${recommendedProfile.stepsPerRotation} pasos/vuelta · Escala Y directo .RD ${scaleY}×).`,
+      },
+    };
+  }
+
+  if (telemetryYStepRatio !== null) {
+    const baseSteps = recommendedProfile.stepsPerRotation || 3200;
+    const computedSteps = roundMm(baseSteps * telemetryYStepRatio, 2);
+    return {
+      connected: true,
+      detectionState,
+      hardwareSignalDetected: true,
+      detectionReason,
+      telemetryYStepRatio,
+      recommendedProfile,
+      autoCalibration: {
+        applied: true,
+        source: 'telemetry_ratio',
+        stepsPerRotation: computedSteps,
+        calibrationScaleY: telemetryYStepRatio,
+        calibrationStatus: 'calculated_pending',
+        rotationDirection: recommendedProfile.rotationDirection,
+        message: `Relación de eje Y detectada en la controladora (${telemetryYStepRatio}× → ${computedSteps} pasos). Verificá 1 giro con "Auto-Calibrar Ahora".`,
+      },
+    };
+  }
+
+  return {
+    connected: true,
+    detectionState,
+    hardwareSignalDetected,
+    detectionReason,
+    telemetryYStepRatio: null,
+    recommendedProfile,
+    autoCalibration: {
+      applied: false,
+      source: 'pending_astra_test',
+      stepsPerRotation: recommendedProfile.stepsPerRotation,
+      calibrationScaleY: recommendedProfile.calibrationScaleY ?? 1,
+      calibrationStatus: recommendedProfile.calibrationStatus,
+      rotationDirection: recommendedProfile.rotationDirection,
+      message:
+        'Vank 9060 conectada. Tocá "▶ Enviar Auto-Calibración a Vank 9060" para calibrar directo desde Astra Studio sin abrir LightBurn.',
+    },
+  };
+}
+
+/**
+ * Calibra directamente el perfil en Astra Studio tras correr el test en Vank 9060 (sin LightBurn):
+ * actualiza pasos/vuelta, factor escala Y directo en .RD (`calibrationScaleY`), marca estado `verified_physical`,
+ * vincula la IP de la controladora para futura auto-calibración al conectar y registra historial.
+ */
+export function applyDirectAstraCalibration(params: {
+  profileId: string;
+  method: RotaryCalibrationMethod;
+  currentSteps: number;
+  currentScaleY: number;
+  expectedValue: number;
+  measuredValue: number;
+  linearMode?: LinearMeasurementMode;
+  objectDiameterMm?: number;
+  isTapered?: boolean;
+  controllerIp?: string;
+  notes?: string;
+}): {
+  success: boolean;
+  error?: string;
+  updatedProfiles: RotaryAccessoryProfile[];
+  updatedProfile: RotaryAccessoryProfile | null;
+  computedSteps: number;
+  calibrationScaleY: number;
+} {
+  const {
+    profileId,
+    method,
+    currentSteps,
+    currentScaleY,
+    expectedValue,
+    measuredValue,
+    linearMode = 'surface_arc',
+    objectDiameterMm,
+    isTapered,
+    controllerIp,
+    notes,
+  } = params;
+
+  const current = loadRotaryAccessoryProfiles();
+  const idx = current.findIndex((p) => p.id === profileId);
+  if (idx < 0) {
+    return {
+      success: false,
+      error: 'Perfil rotativo no encontrado.',
+      updatedProfiles: current,
+      updatedProfile: null,
+      computedSteps: currentSteps,
+      calibrationScaleY: currentScaleY,
+    };
+  }
+
+  if (
+    !Number.isFinite(currentSteps) ||
+    currentSteps <= 0 ||
+    !Number.isFinite(expectedValue) ||
+    expectedValue <= 0 ||
+    !Number.isFinite(measuredValue) ||
+    measuredValue <= 0
+  ) {
+    return {
+      success: false,
+      error: 'Ingresá valores positivos válidos para calibrar.',
+      updatedProfiles: current,
+      updatedProfile: null,
+      computedSteps: currentSteps,
+      calibrationScaleY: currentScaleY,
+    };
+  }
+
+  let effectiveMeasured = measuredValue;
+  let ratio = expectedValue / measuredValue;
+  let computedSteps = roundMm(currentSteps * ratio, 3);
+
+  if (method === 'linear_caliper') {
+    const detailed = computeDetailedLinearCalibration({
+      currentSteps,
+      expectedArcMm: expectedValue,
+      measuredValueMm: measuredValue,
+      mode: linearMode,
+      objectDiameterMm,
+      isTapered,
+    });
+    if (!detailed.valid) {
+      return {
+        success: false,
+        error: detailed.error || 'Error en cálculo geométrico de calibración.',
+        updatedProfiles: current,
+        updatedProfile: null,
+        computedSteps: currentSteps,
+        calibrationScaleY: currentScaleY,
+      };
+    }
+    effectiveMeasured = detailed.effectiveRealArcMm;
+    ratio = detailed.ratio;
+    computedSteps = detailed.computedSteps;
+  } else if (ratio < 0.15 || ratio > 6.0) {
+    return {
+      success: false,
+      error: `El ángulo medido (${measuredValue}°) está fuera del rango compensable (60°..2400°).`,
+      updatedProfiles: current,
+      updatedProfile: null,
+      computedSteps: currentSteps,
+      calibrationScaleY: currentScaleY,
+    };
+  }
+
+  const baseScale =
+    Number.isFinite(currentScaleY) && currentScaleY > 0.05 ? currentScaleY : 1;
+  const nextScaleY = roundMm(Math.max(0.15, Math.min(6.0, baseScale * ratio)), 5);
+  const existing = current[idx];
+  const nowIso = new Date().toISOString();
+
+  const updatedProfile: RotaryAccessoryProfile = {
+    ...existing,
+    stepsPerRotation: computedSteps,
+    proposedStepsPerRotation: undefined,
+    previousStepsPerRotation: existing.previousStepsPerRotation ?? existing.stepsPerRotation,
+    calibrationScaleY: nextScaleY,
+    linkedControllerIp: controllerIp || existing.linkedControllerIp,
+    autoCalibrateOnConnect: true,
+    calibrationStatus: 'verified_physical',
+    isCalibrated: true,
+    calibratedAtIso: nowIso,
+    calibrationMethod: method,
+    verificationEvidence: {
+      method,
+      expectedValue,
+      measuredValue,
+      effectiveRealArcMm: effectiveMeasured,
+      linearMode: method === 'linear_caliper' ? linearMode : undefined,
+      operatorNotes:
+        notes ||
+        `Calibrado automáticamente en Astra Studio (${computedSteps} pasos/vuelta · Escala Y ${nextScaleY}×).`,
+      verifiedAtIso: nowIso,
+    },
+  };
+
+  const updatedProfiles = [...current];
+  updatedProfiles[idx] = updatedProfile;
+  saveRotaryAccessoryProfiles(updatedProfiles);
+  addRotaryCalibrationRecord({
+    accessoryId: updatedProfile.id,
+    accessoryName: updatedProfile.name,
+    method,
+    initialSteps: existing.stepsPerRotation,
+    expectedValue,
+    measuredValue,
+    computedSteps,
+    linearMode: method === 'linear_caliper' ? linearMode : undefined,
+    effectiveRealArcMm: effectiveMeasured,
+    operatorNotes: updatedProfile.verificationEvidence?.operatorNotes,
+  });
+
+  return {
+    success: true,
+    updatedProfiles,
+    updatedProfile,
+    computedSteps,
+    calibrationScaleY: nextScaleY,
+  };
 }

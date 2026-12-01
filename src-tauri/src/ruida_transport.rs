@@ -103,6 +103,29 @@ pub struct RuidaMotionParamsResponse {
     pub speed_factor: Option<f64>,
 }
 
+#[derive(Serialize)]
+pub struct RuidaRotaryTelemetryResponse {
+    pub reachable: bool,
+    pub transport_mode: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub state_bits: u32,
+    pub is_running: bool,
+    pub is_paused: bool,
+    pub is_framing: bool,
+    pub max_speed_x_mm_s: Option<f64>,
+    pub max_speed_y_mm_s: Option<f64>,
+    pub cut_accel_x_mm_s2: Option<f64>,
+    pub cut_accel_y_mm_s2: Option<f64>,
+    pub scan_accel_y_mm_s2: Option<f64>,
+    pub idle_speed_mm_s: Option<f64>,
+    pub speed_factor: Option<f64>,
+    pub y_step_register_raw: Option<u32>,
+    pub u_step_register_raw: Option<u32>,
+    pub axis_flags_raw: Option<u32>,
+    pub files_count: u32,
+    pub rotary_file_names: Vec<String>,
+}
+
 fn parse_ipv4(ip_str: &str) -> Result<Ipv4Addr, String> {
     ip_str
         .trim()
@@ -1227,6 +1250,157 @@ pub async fn query_ruida_motion_params(
     .map_err(|e| format!("Error interno al leer parámetros de movimiento Ruida: {e}"))?
 }
 
+fn query_ruida_rotary_telemetry_internal(
+    target_ip: Ipv4Addr,
+    port: u16,
+) -> RuidaRotaryTelemetryResponse {
+    let mut resp = RuidaRotaryTelemetryResponse {
+        reachable: false,
+        transport_mode: None,
+        latency_ms: None,
+        state_bits: 0,
+        is_running: false,
+        is_paused: false,
+        is_framing: false,
+        max_speed_x_mm_s: None,
+        max_speed_y_mm_s: None,
+        cut_accel_x_mm_s2: None,
+        cut_accel_y_mm_s2: None,
+        scan_accel_y_mm_s2: None,
+        idle_speed_mm_s: None,
+        speed_factor: None,
+        y_step_register_raw: None,
+        u_step_register_raw: None,
+        axis_flags_raw: None,
+        files_count: 0,
+        rotary_file_names: Vec::new(),
+    };
+
+    // 1. Vía TCP Packet (RDC8445S): lectura segura DA 00 de estado + parámetros de ejes Y/U + archivos
+    if let Ok(mut stream) = try_connect_ruida_tcp(target_ip, port, 900) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(450)));
+        let started = Instant::now();
+
+        if let Some(bits) = query_tcp_da00_register(&mut stream, 0x04, 0x00, RUIDA_MAGIC)
+            .or_else(|| query_tcp_da00_register(&mut stream, 0x04, 0x00, RUIDA_MAGIC_ALT))
+        {
+            resp.state_bits = bits;
+            resp.is_running = (bits & 0x01) != 0;
+            resp.is_paused = (bits & 0x02) != 0;
+            resp.is_framing = (bits & (1 << 17)) != 0;
+            resp.reachable = true;
+            resp.transport_mode = Some("TCP_PK".into());
+            resp.latency_ms = Some(started.elapsed().as_millis().max(1) as u64);
+        }
+
+        let read_scaled = |s: &mut TcpStream, hi: u8, lo: u8, div: f64| -> Option<f64> {
+            query_tcp_da00_register(s, hi, lo, RUIDA_MAGIC).map(|v| (v as f64) / div)
+        };
+
+        resp.idle_speed_mm_s = read_scaled(&mut stream, 0x00, 0x05, 1000.0);
+        resp.max_speed_x_mm_s = read_scaled(&mut stream, 0x00, 0x23, 1000.0);
+        resp.max_speed_y_mm_s = read_scaled(&mut stream, 0x00, 0x33, 1000.0);
+        resp.cut_accel_x_mm_s2 = read_scaled(&mut stream, 0x00, 0x25, 1000.0);
+        resp.cut_accel_y_mm_s2 = read_scaled(&mut stream, 0x00, 0x35, 1000.0);
+        resp.scan_accel_y_mm_s2 = read_scaled(&mut stream, 0x02, 0x35, 1000.0);
+        resp.speed_factor = read_scaled(&mut stream, 0x02, 0x1A, 100.0);
+        resp.y_step_register_raw = query_tcp_da00_register(&mut stream, 0x00, 0x31, RUIDA_MAGIC);
+        resp.u_step_register_raw = query_tcp_da00_register(&mut stream, 0x00, 0x41, RUIDA_MAGIC);
+        resp.axis_flags_raw = query_tcp_da00_register(&mut stream, 0x02, 0x10, RUIDA_MAGIC);
+
+        if resp.max_speed_y_mm_s.is_some() || resp.y_step_register_raw.is_some() {
+            resp.reachable = true;
+            if resp.transport_mode.is_none() {
+                resp.transport_mode = Some("TCP_PK".into());
+                resp.latency_ms = Some(started.elapsed().as_millis().max(1) as u64);
+            }
+        }
+
+        if let Some(total_raw) = query_tcp_da00_register(&mut stream, 0x04, 0x05, RUIDA_MAGIC) {
+            resp.files_count = total_raw;
+            let count = total_raw.min(20);
+            if count > 0 {
+                let end = count.min(10);
+                let cmd = [
+                    0xE5,
+                    0x0A,
+                    0x00,
+                    0x00,
+                    ((end >> 7) & 0x7f) as u8,
+                    (end & 0x7f) as u8,
+                ];
+                let payload = build_safe_tcp_probe_payload(&cmd, RUIDA_MAGIC);
+                if stream.write_all(&payload).and_then(|_| stream.flush()).is_ok() {
+                    let mut buf = [0u8; 512];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if n > 0 {
+                            for f in parse_ruida_e50a_file_records(&buf[..n], 0, RUIDA_MAGIC) {
+                                let upper = f.name.to_uppercase();
+                                if upper.contains("ROT") || upper.contains("CAL") {
+                                    resp.rotary_file_names.push(f.name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = stream.shutdown(Shutdown::Both);
+        if resp.reachable {
+            return resp;
+        }
+    }
+
+    // 2. Fallback UDP clásico (50200↔40200) para detectar estado vivo
+    if let Ok((socket, _)) = bind_ruida_socket() {
+        let remote_addr = SocketAddr::V4(SocketAddrV4::new(target_ip, port));
+        let _ = socket.set_write_timeout(Some(Duration::from_millis(400)));
+        let mut buf = [0u8; 64];
+        for (raw_query, magic) in [([0xDAu8, 0x00, 0x04, 0x00], RUIDA_MAGIC), ([0xDAu8, 0x00, 0x05, 0x7E], RUIDA_MAGIC)] {
+            let query = build_safe_ruida_probe_packet_with(&raw_query, magic);
+            drain_stale_datagrams(&socket);
+            let started = Instant::now();
+            if socket.send_to(&query, remote_addr).is_err() {
+                continue;
+            }
+            if let Ok((n, _)) =
+                recv_from_expected_ip(&socket, target_ip, &mut buf, Duration::from_millis(550))
+            {
+                if let Some(bits) = decode_ruida_states_reply(&buf[..n], magic) {
+                    resp.reachable = true;
+                    resp.state_bits = bits;
+                    resp.is_running = (bits & 0x01) != 0;
+                    resp.is_paused = (bits & 0x02) != 0;
+                    resp.is_framing = (bits & (1 << 17)) != 0;
+                    resp.transport_mode = Some("UDP".into());
+                    resp.latency_ms = Some(started.elapsed().as_millis().max(1) as u64);
+                    break;
+                }
+            }
+        }
+    }
+
+    resp
+}
+
+/// Consulta segura de telemetría del controlador Ruida Vank 9060 para auto-detección y calibración rotativa.
+#[tauri::command]
+pub async fn query_ruida_rotary_telemetry(
+    ip: String,
+    port: u16,
+) -> Result<RuidaRotaryTelemetryResponse, String> {
+    let target_ip = parse_ipv4(&ip)?;
+    if port == 0 {
+        return Err("Puerto Ruida inválido.".into());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || query_ruida_rotary_telemetry_internal(target_ip, port))
+        .await
+        .map_err(|e| format!("Error interno al consultar telemetría rotativa Ruida: {e}"))
+}
+
 /// Consulta los archivos almacenados en memoria de la controladora Ruida Vank 9060 (`DA 00 04 05` + `E5 0A`).
 #[tauri::command]
 pub async fn list_ruida_files(ip: String, port: u16) -> Result<RuidaFilesListResponse, String> {
@@ -1907,5 +2081,68 @@ mod tests {
         assert!(relay_res.ok);
         assert_eq!(relay_res.status_code, Some(200));
         assert!(relay_res.body_preview.contains("was_on"));
+    }
+
+    #[test]
+    fn queries_ruida_rotary_telemetry_from_mock_controller() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+
+        let encode_da01 = |hi: u8, lo: u8, val: u32| -> Vec<u8> {
+            let raw = [
+                0xDA,
+                0x01,
+                hi,
+                lo,
+                ((val >> 28) & 0x7f) as u8,
+                ((val >> 21) & 0x7f) as u8,
+                ((val >> 14) & 0x7f) as u8,
+                ((val >> 7) & 0x7f) as u8,
+                (val & 0x7f) as u8,
+            ];
+            let mut out = vec![RUIDA_ACK_ALT];
+            for &b in &raw {
+                out.push(scramble_ruida_byte(b, RUIDA_MAGIC));
+            }
+            out
+        };
+
+        let handle = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_millis(1200))).unwrap();
+            let mut buf = [0u8; 64];
+            while let Ok(n) = conn.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if n == 4 {
+                    let dec: Vec<u8> = buf[..4]
+                        .iter()
+                        .map(|&b| unscramble_ruida_byte(b, RUIDA_MAGIC))
+                        .collect();
+                    if dec[0] == 0xDA && dec[1] == 0x00 {
+                        let reply = match (dec[2], dec[3]) {
+                            (0x04, 0x00) => encode_da01(0x04, 0x00, 0x00),
+                            (0x00, 0x33) => encode_da01(0x00, 0x33, 180_000), // 180 mm/s en Y
+                            (0x00, 0x35) => encode_da01(0x00, 0x35, 900_000), // 900 mm/s^2 accel Y
+                            (0x00, 0x31) => encode_da01(0x00, 0x31, 6400),
+                            (0x04, 0x05) => encode_da01(0x04, 0x05, 0),
+                            (hi, lo) => encode_da01(hi, lo, 0),
+                        };
+                        let _ = conn.write_all(&reply);
+                        let _ = conn.flush();
+                    }
+                }
+            }
+        });
+
+        let telemetry = query_ruida_rotary_telemetry_internal(Ipv4Addr::LOCALHOST, mock_port);
+        handle.join().unwrap();
+        assert!(telemetry.reachable);
+        assert_eq!(telemetry.max_speed_y_mm_s, Some(180.0));
+        assert_eq!(telemetry.cut_accel_y_mm_s2, Some(900.0));
+        assert_eq!(telemetry.y_step_register_raw, Some(6400));
     }
 }

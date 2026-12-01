@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  computeEffectiveRotaryYScale,
   computeRotaryLayout,
   computeRotaryPhysicalSetup,
   correctedRotarySteps,
@@ -40,25 +41,32 @@ import {
 } from '../core/rotary/rotaryEngine';
 import {
   addRotaryCalibrationRecord,
+  analyzeRuidaRotaryConnection,
+  applyDirectAstraCalibration,
   CalibrationStatus,
   computeDetailedLinearCalibration,
   confirmPhysicalVerification,
   deleteRotaryAccessoryProfile,
   deleteRotaryRecipe,
+  FlatGantryRuidaBaseline,
   LinearMeasurementMode,
+  loadFlatGantryBaseline,
   loadRotaryAccessoryProfiles,
   loadRotaryCalibrationHistory,
   loadRotaryRecipes,
   recordProposedCalibration,
   revertCalibrationOnProfile,
   RotaryAccessoryProfile,
+  RotaryAutoConnectAnalysis,
   RotaryCalibrationRecord,
   RotaryDirection,
   RotaryJobRecipe,
+  saveFlatGantryBaseline,
   saveRotaryAccessoryProfile,
   saveRotaryRecipe,
 } from '../core/rotary/rotaryProfiles';
 import {
+  compileRotaryCalibrationTestRd,
   compileRotaryToRuidaRd,
   exportRotaryDxf,
   exportRotaryGuideSvg,
@@ -69,8 +77,11 @@ import {
 import { RuidaUploadProgress } from '../core/workbench/ruidaCompiler';
 import {
   probeVankRuidaConnection,
+  queryVankRuidaRotaryTelemetry,
+  RuidaRotaryTelemetryResponse,
   uploadRdBytesToVankRuida,
 } from '../core/workbench/ruidaTransportClient';
+import { playWorkshopCompletionAlertChime } from '../core/workbench/jobTimerAlert';
 import { VANK_9060_DEFAULT_IP } from '../core/workbench/workbenchTypes';
 import { LogoOutputFile } from '../core/exporters/logoFolder';
 import { roundMm } from '../core/geometry/geometryEngine';
@@ -408,6 +419,37 @@ export function RotaryPanel({
     progress?: RuidaUploadProgress | null;
     message?: string;
   } | null>(null);
+
+  // Detección automática al conectar Vank 9060 + Auto-Calibración directa en Astra Studio
+  const [flatBaseline, setFlatBaseline] = useState<FlatGantryRuidaBaseline | null>(
+    () => loadFlatGantryBaseline()
+  );
+  const [lastTelemetry, setLastTelemetry] =
+    useState<RuidaRotaryTelemetryResponse | null>(null);
+  const [autoConnectAnalysis, setAutoConnectAnalysis] =
+    useState<RotaryAutoConnectAnalysis | null>(null);
+  const [isCheckingRotaryTelemetry, setIsCheckingRotaryTelemetry] =
+    useState<boolean>(false);
+  const [calibrationTestMode, setCalibrationTestMode] = useState<
+    'spin_360' | 'linear_ruler'
+  >('spin_360');
+  const [calibrationDrySpin, setCalibrationDrySpin] = useState<boolean>(true);
+  const [calibrationTestSpanMm, setCalibrationTestSpanMm] =
+    useState<number>(50);
+  const [calibrationObservedValueStr, setCalibrationObservedValueStr] =
+    useState<string>('360');
+  const [calibrationRunState, setCalibrationRunState] = useState<
+    'idle' | 'sent_waiting_start' | 'running_on_vank' | 'ready_to_verify'
+  >('idle');
+  const wasVankConnectedRef = useRef<boolean>(false);
+  const calibrationRunStateRef = useRef(calibrationRunState);
+  calibrationRunStateRef.current = calibrationRunState;
+  const configRef = useRef(config);
+  configRef.current = config;
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+  const selectedProfileIdRef = useRef(selectedProfileId);
+  selectedProfileIdRef.current = selectedProfileId;
 
   const activeProfile = profiles.find((p) => p.id === selectedProfileId);
 
@@ -765,9 +807,224 @@ export function RotaryPanel({
       setConfig((c) => ({
         ...c,
         stepsPerRotation: res.revertedProfile?.stepsPerRotation,
+        calibrationScaleY: 1,
+        calibrationStatus: res.revertedProfile?.calibrationStatus,
       }));
     }
     setStatusBanner('Calibración revertida al estado anterior.');
+  };
+
+  // Detectar conexión del controlador Ruida Vank 9060 y auto-calibrar rotativo al instante
+  const runAutoDetectAndCalibrate = async (isAutoPoll = false) => {
+    if (!isAutoPoll) setIsCheckingRotaryTelemetry(true);
+    try {
+      const telemetry = await queryVankRuidaRotaryTelemetry({
+        ip: ruidaIp,
+        port: ruidaPort,
+      });
+      setLastTelemetry(telemetry);
+      const analysis = analyzeRuidaRotaryConnection({
+        telemetry,
+        profiles: profilesRef.current,
+        activeProfileId: selectedProfileIdRef.current,
+        controllerIp: ruidaIp,
+        flatBaseline,
+      });
+      setAutoConnectAnalysis(analysis);
+
+      // Seguimiento vivo de rutina ASTCAL01 ejecutándose en la máquina
+      if (telemetry.reachable) {
+        if (
+          telemetry.is_running &&
+          calibrationRunStateRef.current === 'sent_waiting_start'
+        ) {
+          setCalibrationRunState('running_on_vank');
+        } else if (
+          !telemetry.is_running &&
+          !telemetry.is_paused &&
+          calibrationRunStateRef.current === 'running_on_vank'
+        ) {
+          setCalibrationRunState('ready_to_verify');
+          playWorkshopCompletionAlertChime();
+          setStatusBanner(
+            '✅ Prueba de calibración terminada en Vank 9060. Confirmá cuánto giró o midió para fijar la escala automática.'
+          );
+        }
+      }
+
+      const justConnected = !wasVankConnectedRef.current && analysis.connected;
+      wasVankConnectedRef.current = analysis.connected;
+
+      if (analysis.connected && (justConnected || !isAutoPoll)) {
+        setRuidaStatus({
+          reachable: true,
+          udpHandshakeOk: true,
+          latencyMs: telemetry.latency_ms,
+          message: analysis.detectionReason,
+        });
+        if (analysis.autoCalibration.applied) {
+          const recProf = analysis.recommendedProfile;
+          setSelectedProfileId(recProf.id);
+          onConfigChange({
+            ...configRef.current,
+            accessoryProfileId: recProf.id,
+            rotaryType: recProf.type,
+            rollerDiameterMm:
+              recProf.type === 'roller'
+                ? (recProf.rollerDiameterMm ?? 50.0)
+                : undefined,
+            stepsPerRotation: analysis.autoCalibration.stepsPerRotation,
+            rotationDirection: analysis.autoCalibration.rotationDirection,
+            calibrationScaleY: analysis.autoCalibration.calibrationScaleY,
+            calibrationStatus: analysis.autoCalibration.calibrationStatus,
+            applyScaleInRd: true,
+          });
+          setStatusBanner(`⚡ ${analysis.autoCalibration.message}`);
+        } else if (!isAutoPoll) {
+          setStatusBanner(analysis.autoCalibration.message);
+        }
+      } else if (!isAutoPoll && !analysis.connected) {
+        setRuidaStatus({
+          reachable: false,
+          message: analysis.detectionReason,
+        });
+      }
+    } finally {
+      if (!isAutoPoll) setIsCheckingRotaryTelemetry(false);
+    }
+  };
+
+  useEffect(() => {
+    void runAutoDetectAndCalibrate(true);
+    const timer = window.setInterval(() => {
+      void runAutoDetectAndCalibrate(true);
+    }, 3500);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ruidaIp, flatBaseline]);
+
+  const handleCaptureFlatBaseline = () => {
+    if (!lastTelemetry?.reachable) {
+      setSaveError('Conectá primero la Vank 9060 para capturar su referencia.');
+      return;
+    }
+    const saved = saveFlatGantryBaseline({
+      controllerIp: ruidaIp,
+      maxSpeedYMmS: lastTelemetry.max_speed_y_mm_s,
+      cutAccelYMmS2: lastTelemetry.cut_accel_y_mm_s2,
+      yStepRegisterRaw: lastTelemetry.y_step_register_raw,
+    });
+    setFlatBaseline(saved);
+    setStatusBanner(
+      `✓ Referencia de mesa plana guardada (Vel.Y=${saved.maxSpeedYMmS ?? '—'} mm/s · Reg.Y=${saved.yStepRegisterRaw ?? '—'}). Al conectar el rotativo Astra comparará estos valores automáticamente.`
+    );
+  };
+
+  const handleSendAstraCalibrationTestRd = async (mode: 'send' | 'download') => {
+    setSaveError(null);
+    try {
+      const artifact = compileRotaryCalibrationTestRd({
+        config,
+        testMode: calibrationTestMode,
+        testSpanMm: calibrationTestSpanMm,
+        drySpin: calibrationDrySpin,
+        speedMmPerSec: layerParams.speedMmPerSec ?? 120,
+        markPowerPercent: layerParams.maxPowerPercent ?? 12,
+        ruidaJobName: 'ASTCAL01',
+      });
+      setCalibrationObservedValueStr(
+        calibrationTestMode === 'spin_360'
+          ? '360'
+          : String(calibrationTestSpanMm)
+      );
+
+      if (mode === 'download') {
+        const blob = new Blob([new Uint8Array(artifact.rdBytes)], {
+          type: 'application/octet-stream',
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = artifact.filenameSuggested;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        setCalibrationRunState('ready_to_verify');
+        setStatusBanner(
+          `✓ Rutina de calibración "${artifact.filenameSuggested}" generada. Ejecutala e ingresá la lectura observada.`
+        );
+        return;
+      }
+
+      setRuidaStatus({
+        sending: true,
+        progress: null,
+        message: `Enviando rutina ASTCAL01 a ${ruidaIp}:${ruidaPort}…`,
+      });
+      const res = await uploadRdBytesToVankRuida({
+        ip: ruidaIp,
+        port: ruidaPort,
+        rdBytes: artifact.rdBytes,
+        jobName: artifact.ruidaJobName,
+        onProgress: (progress) =>
+          setRuidaStatus((prev) => ({
+            ...prev,
+            sending: true,
+            progress,
+            message: `Cargando calibración (${progress.percent}%)…`,
+          })),
+      });
+      setRuidaStatus({ reachable: res.success, message: res.message });
+      if (res.success) {
+        setCalibrationRunState('sent_waiting_start');
+        setStatusBanner(
+          '✓ Rutina ASTCAL01 enviada a la Vank 9060. Tocá Start en la máquina y luego confirmá el valor observado.'
+        );
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setSaveError(msg);
+      setRuidaStatus({ reachable: false, message: msg });
+    }
+  };
+
+  const handleApplyDirectAstraCalibration = () => {
+    setSaveError(null);
+    const measured = Number(calibrationObservedValueStr.replace(',', '.'));
+    const expected =
+      calibrationTestMode === 'spin_360' ? 360 : calibrationTestSpanMm;
+    const targetId = config.accessoryProfileId || selectedProfileId;
+    const res = applyDirectAstraCalibration({
+      profileId: targetId,
+      method:
+        calibrationTestMode === 'spin_360' ? 'angular_360' : 'linear_caliper',
+      currentSteps: config.stepsPerRotation ?? 3200,
+      currentScaleY: config.calibrationScaleY ?? 1,
+      expectedValue: expected,
+      measuredValue: measured,
+      linearMode: calibrationTestMode === 'linear_ruler' ? linearMode : undefined,
+      objectDiameterMm: config.objectDiameterMm,
+      isTapered: isTapered(config),
+      controllerIp: ruidaIp,
+    });
+    if (!res.success || !res.updatedProfile) {
+      setSaveError(res.error || 'No se pudo aplicar la calibración directa.');
+      return;
+    }
+    setProfiles(res.updatedProfiles);
+    setCalibHistory(loadRotaryCalibrationHistory());
+    setConfig((c) => ({
+      ...c,
+      stepsPerRotation: res.computedSteps,
+      calibrationScaleY: res.calibrationScaleY,
+      calibrationStatus: 'verified_physical',
+      applyScaleInRd: true,
+    }));
+    setCalibrationRunState('idle');
+    setStatusBanner(
+      `✓ Auto-calibración guardada en "${res.updatedProfile.name}": ${res.computedSteps} pasos/vuelta · Escala Y directo .RD ${res.calibrationScaleY}×. La próxima vez que conectes la máquina se aplicará sola.`
+    );
   };
 
   // Guardar paquete de archivos de producción (.SVG + .TXT + opcional .LBRN2, .DXF, Guías T1)
@@ -1051,6 +1308,9 @@ export function RotaryPanel({
           {activeProfile?.calibrationStatus === 'verified_physical' ? (
             <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
               ✓ {activeProfile.stepsPerRotation} pasos/vuelta
+              {computeEffectiveRotaryYScale(config) !== 1
+                ? ` · Escala Y ${computeEffectiveRotaryYScale(config)}×`
+                : ''}
             </span>
           ) : activeProfile?.calibrationStatus === 'calculated_pending' ? (
             <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
@@ -1061,6 +1321,31 @@ export function RotaryPanel({
               {config.stepsPerRotation ?? 3200} pasos/vuelta (sin calibrar)
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => void runAutoDetectAndCalibrate(false)}
+            disabled={isCheckingRotaryTelemetry}
+            title={
+              autoConnectAnalysis?.detectionReason ||
+              'Detectar conexión del rotativo y aplicar calibración en Vank 9060'
+            }
+            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition flex items-center gap-1 ${
+              autoConnectAnalysis?.connected
+                ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/50 hover:bg-emerald-900/70'
+                : 'bg-slate-800/90 text-slate-300 border-slate-700 hover:bg-slate-700'
+            }`}
+          >
+            <Wifi className="w-3 h-3 shrink-0" />
+            <span>
+              {isCheckingRotaryTelemetry
+                ? 'Detectando…'
+                : autoConnectAnalysis?.connected
+                  ? autoConnectAnalysis.hardwareSignalDetected
+                    ? 'Rotador detectado ✓'
+                    : 'Vank conectada ✓'
+                  : 'Detectar rotador'}
+            </span>
+          </button>
         </div>
 
         <button
@@ -1842,6 +2127,56 @@ export function RotaryPanel({
              ===================================================================== */}
           {sidebarTab === 'object' && (
             <div className="p-4 space-y-3.5 text-xs">
+              {/* Tarjeta compacta de Auto-Detección & Auto-Calibración al conectar Vank 9060 */}
+              <div
+                className={`p-3 rounded-xl border space-y-2 ${
+                  autoConnectAnalysis?.connected
+                    ? 'bg-emerald-950/25 border-emerald-500/40'
+                    : 'bg-slate-900/80 border-slate-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        autoConnectAnalysis?.connected
+                          ? 'bg-emerald-400 animate-pulse'
+                          : 'bg-slate-500'
+                      }`}
+                    />
+                    <span className="font-bold text-[11px] text-white truncate">
+                      {autoConnectAnalysis?.connected
+                        ? autoConnectAnalysis.hardwareSignalDetected
+                          ? 'Rotativo detectado en Vank 9060'
+                          : 'Vank 9060 conectada'
+                        : 'Detección automática de rotativo'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void runAutoDetectAndCalibrate(false)}
+                      disabled={isCheckingRotaryTelemetry}
+                      className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-[10px] font-bold"
+                    >
+                      {isCheckingRotaryTelemetry ? 'Buscando…' : 'Detectar ahora'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSidebarTab('calibration')}
+                      className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/50 text-amber-200 text-[10px] font-bold"
+                    >
+                      Auto-Calibrar →
+                    </button>
+                  </div>
+                </div>
+                <p className="text-[10px] text-slate-300 leading-snug">
+                  {autoConnectAnalysis
+                    ? autoConnectAnalysis.autoCalibration.message
+                    : 'Al detectar la Vank 9060 en red, Astra Studio vincula el Mandril/Rodillos y aplica la escala Y calibrada automáticamente sin usar LightBurn.'}
+                </p>
+              </div>
+
               {/* 1.1 Selección de Perfil de Accesorio y Plantilla de Objeto en una sola tarjeta prolija */}
               <div className="bg-slate-900/75 p-3.5 rounded-xl border border-slate-800 space-y-3">
                 <div className="grid grid-cols-1 gap-2.5">
@@ -2905,6 +3240,206 @@ export function RotaryPanel({
              ===================================================================== */}
           {sidebarTab === 'calibration' && (
             <div className="p-4 space-y-3.5 text-xs">
+              {/* Panel principal de Auto-Detección + Auto-Calibración directa Astra Studio (Sin LightBurn) */}
+              <div className="p-3 rounded-xl bg-gradient-to-br from-cyan-950/35 to-slate-900 border border-cyan-500/40 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-cyan-200 flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
+                    <span>Auto-Calibración Directa (Sin LightBurn)</span>
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void runAutoDetectAndCalibrate(false)}
+                      disabled={isCheckingRotaryTelemetry}
+                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 text-[10px] font-semibold"
+                    >
+                      {isCheckingRotaryTelemetry ? 'Leyendo…' : 'Detectar Vank'}
+                    </button>
+                    {autoConnectAnalysis?.connected && (
+                      <button
+                        type="button"
+                        onClick={handleCaptureFlatBaseline}
+                        title="Guarda los parámetros actuales como referencia de mesa plana para detectar el cambio cuando conectes el rotador"
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[10px]"
+                      >
+                        Base plana
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {autoConnectAnalysis && (
+                  <div className="text-[10px] bg-slate-950/80 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-300 space-y-0.5">
+                    <div className="font-semibold text-white">
+                      {autoConnectAnalysis.detectionReason}
+                    </div>
+                    {lastTelemetry?.reachable && (
+                      <div className="font-mono text-slate-400">
+                        Vel.Y: {lastTelemetry.max_speed_y_mm_s ?? '—'} mm/s · Acel.Y:{' '}
+                        {lastTelemetry.cut_accel_y_mm_s2 ?? '—'} mm/s² · Reg.Y:{' '}
+                        {lastTelemetry.y_step_register_raw ?? '—'}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 1. Elegir rutina directa ASTCAL01 */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCalibrationTestMode('spin_360');
+                      setCalibrationObservedValueStr('360');
+                    }}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border ${
+                      calibrationTestMode === 'spin_360'
+                        ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                        : 'bg-slate-950 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    1. Giro completo 360°
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCalibrationTestMode('linear_ruler');
+                      setCalibrationObservedValueStr(String(calibrationTestSpanMm));
+                    }}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border ${
+                      calibrationTestMode === 'linear_ruler'
+                        ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                        : 'bg-slate-950 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    2. Regla calibrada ({calibrationTestSpanMm} mm)
+                  </button>
+                </div>
+
+                {calibrationTestMode === 'spin_360' ? (
+                  <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={calibrationDrySpin}
+                      onChange={(e) => setCalibrationDrySpin(e.target.checked)}
+                      className="accent-cyan-500"
+                    />
+                    <span>Giro de prueba en vacío (0% láser, sin marcar la pieza)</span>
+                  </label>
+                ) : (
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <span className="text-slate-300">Distancia nominal del patrón (mm):</span>
+                    <input
+                      type="number"
+                      min="10"
+                      max="300"
+                      step="5"
+                      value={calibrationTestSpanMm}
+                      onChange={(e) => {
+                        const v = Math.max(10, Math.min(300, Number(e.target.value) || 50));
+                        setCalibrationTestSpanMm(v);
+                        setCalibrationObservedValueStr(String(v));
+                      }}
+                      className="w-20 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-white"
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleSendAstraCalibrationTestRd('send')}
+                    className="py-1.5 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] flex items-center justify-center gap-1"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Enviar Test ASTCAL01</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSendAstraCalibrationTestRd('download')}
+                    className="py-1.5 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 font-semibold text-[11px] flex items-center justify-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Bajar .RD Test</span>
+                  </button>
+                </div>
+
+                {calibrationRunState !== 'idle' && (
+                  <div className="text-[10px] font-semibold px-2.5 py-1.5 rounded bg-amber-950/50 border border-amber-500/40 text-amber-200">
+                    {calibrationRunState === 'sent_waiting_start'
+                      ? '⏳ ASTCAL01 cargado en Vank 9060: presioná Start en el panel de la máquina…'
+                      : calibrationRunState === 'running_on_vank'
+                        ? '🔄 Prueba ejecutándose en la Vank 9060…'
+                        : '✅ Prueba finalizada: ingresá cuánto giró/midió abajo para calibrar automáticamente.'}
+                  </div>
+                )}
+
+                {/* 2. Confirmar medida y calibrar automáticamente en Astra Studio */}
+                <div className="flex items-end gap-2 pt-0.5">
+                  <label className="flex-1">
+                    <span className="text-[10px] text-slate-300 block mb-0.5">
+                      {calibrationTestMode === 'spin_360'
+                        ? 'Giro real observado en la pieza (°):'
+                        : `Medida real observada (nominal ${calibrationTestSpanMm} mm):`}
+                    </span>
+                    <input
+                      aria-label="Valor observado en calibración directa Astra"
+                      type="number"
+                      min="1"
+                      max="2400"
+                      step="0.5"
+                      value={calibrationObservedValueStr}
+                      onChange={(e) => setCalibrationObservedValueStr(e.target.value)}
+                      className={field}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleApplyDirectAstraCalibration}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-extrabold text-[11px] shrink-0"
+                  >
+                    ✓ Calibrar en Astra
+                  </button>
+                </div>
+
+                {/* Compensación directa Y en .RD + Auto-calibrar al conectar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-cyan-500/20 text-[10px] text-slate-300">
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.applyScaleInRd !== false}
+                      onChange={(e) =>
+                        setConfig((c) => ({ ...c, applyScaleInRd: e.target.checked }))
+                      }
+                      className="accent-emerald-500"
+                    />
+                    <span>
+                      Compensar Y en .RD (
+                      <strong className="font-mono text-emerald-300">
+                        {computeEffectiveRotaryYScale(config)}×
+                      </strong>
+                      )
+                    </span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={activeProfile?.autoCalibrateOnConnect !== false}
+                      onChange={(e) => {
+                        if (!activeProfile) return;
+                        const updated = saveRotaryAccessoryProfile({
+                          ...activeProfile,
+                          autoCalibrateOnConnect: e.target.checked,
+                        });
+                        setProfiles(updated);
+                      }}
+                      className="accent-cyan-500"
+                    />
+                    <span>Auto-calibrar al conectar</span>
+                  </label>
+                </div>
+              </div>
+
               <div className="flex items-center justify-between gap-2">
                 <span className="font-bold text-white flex items-center gap-1.5">
                   <Target className="w-4 h-4 text-cyan-400" />
@@ -3036,7 +3571,7 @@ export function RotaryPanel({
                 {calibMethod === 'angular' ? (
                   <div className="space-y-2.5 bg-slate-900/90 p-3 rounded-xl border border-slate-800">
                     <p className="text-[11px] text-slate-300">
-                      Ejecutá el botón <em>Test</em> en LightBurn Rotary Setup. Si el mandril Sanou no regresó exacto a la marca de 360°, ingresá los grados reales observados:
+                      Ejecutá el Test directo desde Astra Studio (<em>ASTCAL01</em>) o desde LightBurn. Si el mandril Sanou no regresó exacto a la marca de 360°, ingresá los grados reales observados:
                     </p>
                     <div className="flex items-end gap-2">
                       <label className="flex-1">
